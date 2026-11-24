@@ -168,14 +168,14 @@ class Settings(BaseSettings):
     all_proxy: str = Field(default="", validation_alias="ALL_PROXY")
     no_proxy: str = Field(default="", validation_alias="NO_PROXY")
 
-    scan_interval_seconds: int = 60
+    scan_interval_seconds: int = 900
     scan_page_size: int = 100
-    scan_probe_active_accounts: bool = True
-    scan_probe_interval_seconds: int = 60
-    upstream_probe_enabled: bool = True
+    scan_probe_active_accounts: bool = False
+    scan_probe_interval_seconds: int = 900
+    upstream_probe_enabled: bool = False
     upstream_probe_interval_seconds: int = 1800
     upstream_probe_max_per_scan: int = 1
-    material_sync_enabled: bool = True
+    material_sync_enabled: bool = False
     material_sync_hour: int = 0
     material_sync_timezone: str = "Asia/Shanghai"
     recovery_max_attempts: int = 3

@@ -84,6 +84,26 @@ class Database:
                         updated_at TEXT NOT NULL
                     );
 
+                    CREATE TABLE IF NOT EXISTS account_groups (
+                        group_id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        auto_relogin_enabled INTEGER NOT NULL DEFAULT 0,
+                        scan_interval_seconds INTEGER NOT NULL DEFAULT 86400,
+                        last_relogin_scan_at TEXT,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS account_group_memberships (
+                        sub2api_account_id INTEGER NOT NULL,
+                        group_id INTEGER NOT NULL,
+                        PRIMARY KEY(sub2api_account_id, group_id),
+                        FOREIGN KEY(sub2api_account_id) REFERENCES account_mapping(sub2api_account_id)
+                            ON DELETE CASCADE,
+                        FOREIGN KEY(group_id) REFERENCES account_groups(group_id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_account_group_memberships_group
+                        ON account_group_memberships(group_id, sub2api_account_id);
+
                     CREATE TABLE IF NOT EXISTS mailbox_pool (
                         id TEXT PRIMARY KEY,
                         email TEXT NOT NULL UNIQUE,
@@ -521,6 +541,117 @@ class Database:
                 ),
             )
 
+    def replace_account_groups(self, account_id: int, groups: list[dict[str, Any]]) -> None:
+        """Persist the current Sub2API group memberships for one account."""
+        now = utc_now()
+        normalized: dict[int, str] = {}
+        for group in groups:
+            try:
+                group_id = int(group.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if group_id > 0:
+                normalized[group_id] = str(group.get("name") or f"分组 #{group_id}").strip() or f"分组 #{group_id}"
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for group_id, name in normalized.items():
+                conn.execute(
+                    """
+                    INSERT INTO account_groups(group_id, name, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at
+                    """,
+                    (group_id, name, now),
+                )
+            conn.execute(
+                "DELETE FROM account_group_memberships WHERE sub2api_account_id=?", (account_id,)
+            )
+            conn.executemany(
+                "INSERT INTO account_group_memberships(sub2api_account_id, group_id) VALUES (?, ?)",
+                [(account_id, group_id) for group_id in normalized],
+            )
+            conn.commit()
+
+    def list_account_groups(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.*, COUNT(a.sub2api_account_id) AS account_count
+                FROM account_groups g
+                LEFT JOIN account_group_memberships m ON m.group_id=g.group_id
+                LEFT JOIN account_mapping a ON a.sub2api_account_id=m.sub2api_account_id
+                    AND a.remote_present=1
+                GROUP BY g.group_id
+                ORDER BY lower(g.name), g.group_id
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def account_groups_for(self, account_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.group_id, g.name, g.auto_relogin_enabled, g.scan_interval_seconds,
+                       g.last_relogin_scan_at
+                FROM account_groups g
+                JOIN account_group_memberships m ON m.group_id=g.group_id
+                WHERE m.sub2api_account_id=?
+                ORDER BY lower(g.name), g.group_id
+                """,
+                (account_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_account_group_policy(
+        self, group_id: int, *, auto_relogin_enabled: bool, scan_interval_seconds: int
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE account_groups
+                SET auto_relogin_enabled=?, scan_interval_seconds=?,
+                    last_relogin_scan_at=CASE WHEN auto_relogin_enabled <> ? THEN NULL
+                                              ELSE last_relogin_scan_at END,
+                    updated_at=?
+                WHERE group_id=?
+                """,
+                (int(auto_relogin_enabled), scan_interval_seconds, int(auto_relogin_enabled), now, group_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError("account group not found")
+        return next(group for group in self.list_account_groups() if int(group["group_id"]) == group_id)
+
+    def due_relogin_groups(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        now = now or datetime.now(timezone.utc)
+        due: list[dict[str, Any]] = []
+        for group in self.list_account_groups():
+            if not group.get("auto_relogin_enabled"):
+                continue
+            last = group.get("last_relogin_scan_at")
+            if not last:
+                due.append(group)
+                continue
+            try:
+                last_at = datetime.fromisoformat(str(last))
+                if last_at.tzinfo is None:
+                    last_at = last_at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                due.append(group)
+                continue
+            if (now - last_at).total_seconds() >= int(group["scan_interval_seconds"]):
+                due.append(group)
+        return due
+
+    def mark_relogin_groups_scanned(self, group_ids: set[int]) -> None:
+        if not group_ids:
+            return
+        with self.connect() as conn:
+            conn.executemany(
+                "UPDATE account_groups SET last_relogin_scan_at=?, updated_at=? WHERE group_id=?",
+                [(utc_now(), utc_now(), group_id) for group_id in group_ids],
+            )
+
     def mark_accounts_missing(self, account_ids: set[int]) -> int:
         """Hide local mappings absent from a successful remote account scan."""
         now = utc_now()
@@ -564,6 +695,21 @@ class Database:
                 "SELECT * FROM account_mapping WHERE sub2api_account_id = ?", (account_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def find_current_accounts_by_email(self, email: str) -> list[dict[str, Any]]:
+        normalized_email = str(email or "").strip().lower()
+        if not normalized_email:
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM account_mapping
+                WHERE remote_present=1 AND lower(trim(email))=?
+                ORDER BY sub2api_account_id
+                """,
+                (normalized_email,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def latest_task_for_account(self, account_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -662,21 +808,55 @@ class Database:
             )
             conn.commit()
 
-    def list_accounts(self, *, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
+    def list_accounts(
+        self, *, limit: int | None = 200, offset: int = 0, group_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        pagination = "" if limit is None else "LIMIT ? OFFSET ?"
+        group_filter = ""
+        parameters: list[Any] = []
+        if group_id is not None:
+            group_filter = """
+                AND EXISTS (
+                    SELECT 1 FROM account_group_memberships m
+                    WHERE m.sub2api_account_id=account_mapping.sub2api_account_id AND m.group_id=?
+                )
+            """
+            parameters.append(group_id)
+        if limit is not None:
+            parameters.extend((limit, offset))
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM account_mapping
                 WHERE remote_present = 1
+                {group_filter}
                 ORDER BY CASE status WHEN 'auth_failed' THEN 0
                                      WHEN 'reauth_required' THEN 1
                                      WHEN 'recovering' THEN 2 ELSE 3 END,
                          COALESCE(last_401_at, '') DESC, sub2api_account_id
-                LIMIT ? OFFSET ?
+                {pagination}
                 """,
-                (limit, offset),
+                parameters,
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def count_accounts(self, *, group_id: int | None = None) -> int:
+        group_filter = ""
+        parameters: tuple[Any, ...] = ()
+        if group_id is not None:
+            group_filter = """
+                AND EXISTS (
+                    SELECT 1 FROM account_group_memberships m
+                    WHERE m.sub2api_account_id=account_mapping.sub2api_account_id AND m.group_id=?
+                )
+            """
+            parameters = (group_id,)
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS count FROM account_mapping WHERE remote_present=1 {group_filter}",
+                parameters,
+            ).fetchone()
+        return int(row["count"] if row else 0)
 
     def save_credentials(
         self,

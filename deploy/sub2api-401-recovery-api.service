@@ -1,0 +1,26 @@
+[Unit]
+Description=Sub2API 401 Recovery Dashboard API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sub2api-recovery
+Group=sub2api-recovery
+WorkingDirectory=/opt/sub2api-401-recovery
+EnvironmentFile=/etc/sub2api-401-recovery.env
+Environment=HOME=/var/lib/sub2api-401-recovery
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/sub2api-401-recovery/playwright-browsers
+ExecStart=/bin/sh -c 'exec /opt/sub2api-401-recovery/.venv/bin/uvicorn app.main:app --host "$APP_HOST" --port "$APP_PORT"'
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/lib/sub2api-401-recovery
+
+[Install]
+WantedBy=multi-user.target

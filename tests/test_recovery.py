@@ -6,7 +6,7 @@ from app.oauth import OAuthError
 from app.automatic_browser import AutomaticBrowserError
 from app.mailbox import MailboxError, MailboxEvidence
 from app.note_credentials import NoteCredentials
-from app.recovery import RecoveryCoordinator, RecoveryRuntime
+from app.recovery import RecoveryCoordinator, RecoveryFailure, RecoveryRuntime
 from app.sub2api import AccountTestResult, Sub2APIError
 
 
@@ -234,6 +234,10 @@ def test_confirmed_401_skips_both_refresh_paths_and_starts_oauth(database, setti
 
 
 class ReplacementOAuth:
+    def __init__(self, *, organization_id="", chatgpt_account_id="acct-new"):
+        self.organization_id = organization_id
+        self.chatgpt_account_id = chatgpt_account_id
+
     def exchange_code(self, *, code, code_verifier, redirect_uri):
         assert code == "authorization-code"
         assert code_verifier
@@ -246,7 +250,8 @@ class ReplacementOAuth:
             expires_in=3600,
             client_id="client",
             email="demo@example.com",
-            chatgpt_account_id="acct-new",
+            chatgpt_account_id=self.chatgpt_account_id,
+            organization_id=self.organization_id,
         )
 
 
@@ -384,6 +389,7 @@ def test_scan_queues_current_sub2api_401_error_shape(database, settings):
 
 def test_scan_uses_dynamic_upstream_probe_for_hidden_401(database, settings):
     settings.scan_probe_active_accounts = False
+    settings.upstream_probe_enabled = True
     settings.automation_require_complete_notes = False
 
     class Hidden401Sub2API(ScanSub2API):
@@ -1059,6 +1065,92 @@ def test_oauth_identity_change_creates_replacement_account(database, settings):
     assert replacement_credentials["refresh_token"] == "replacement-refresh"
     assert replacement_credentials["email_password"] == "mail-secret"
     assert database.get_oauth_session(session["id"])["status"] == "completed"
+
+
+def test_oauth_workspace_mismatch_preserves_original_credentials(database, settings):
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 7, "email": "demo@example.com", "username": "team", "status": "auth_failed"}
+    )
+    original_credentials = {
+        "access_token": "old-access",
+        "refresh_token": "old-refresh",
+        "chatgpt_account_id": "acct-old",
+        "organization_id": "org-team",
+        "email": "demo@example.com",
+    }
+    database.save_credentials(7, original_credentials)
+    task_id, _ = database.create_task(7, trigger="test")
+    sub2api = ReplacementSub2API()
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, ReplacementOAuth(organization_id="org-personal"), settings)
+    )
+    session = coordinator.start_reauthorization(7, task_id=task_id)
+    callback_state = database.get_oauth_session(session["id"])["state"]
+
+    try:
+        coordinator.complete_authorization(
+            session_id=session["id"],
+            callback_url=f"http://localhost:1455/auth/callback?code=authorization-code&state={callback_state}",
+        )
+        raise AssertionError("expected workspace mismatch to fail")
+    except RecoveryFailure as exc:
+        assert exc.reason == "OAuth returned a different workspace; original credentials were not changed"
+
+    assert database.load_credentials(7) == original_credentials
+    assert sub2api.created == []
+    assert sub2api.disabled == []
+    assert database.get_oauth_session(session["id"])["status"] == "failed"
+    assert database.get_task(task_id)["status"] == "manual_required"
+    assert database.get_task(task_id)["stage"] == "workspace_mismatch"
+
+
+def test_oauth_default_workspace_is_saved_when_original_has_none(database, settings):
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 8, "email": "demo@example.com", "status": "auth_failed"}
+    )
+    database.save_credentials(8, {"access_token": "old-access", "refresh_token": "old-refresh"})
+    task_id, _ = database.create_task(8, trigger="test")
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, FakeSub2API(), ReplacementOAuth(organization_id="org-default"), settings)
+    )
+    session = coordinator.start_reauthorization(8, task_id=task_id)
+    callback_state = database.get_oauth_session(session["id"])["state"]
+
+    result = coordinator.complete_authorization(
+        session_id=session["id"],
+        callback_url=f"http://localhost:1455/auth/callback?code=authorization-code&state={callback_state}",
+    )
+
+    assert result["status"] == "completed"
+    assert database.load_credentials(8)["organization_id"] == "org-default"
+
+
+def test_oauth_matching_workspace_completes_authorization(database, settings):
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 9, "email": "demo@example.com", "status": "auth_failed"}
+    )
+    database.save_credentials(
+        9,
+        {
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "organization_id": "org-team",
+        },
+    )
+    task_id, _ = database.create_task(9, trigger="test")
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, FakeSub2API(), ReplacementOAuth(organization_id="org-team"), settings)
+    )
+    session = coordinator.start_reauthorization(9, task_id=task_id)
+    callback_state = database.get_oauth_session(session["id"])["state"]
+
+    result = coordinator.complete_authorization(
+        session_id=session["id"],
+        callback_url=f"http://localhost:1455/auth/callback?code=authorization-code&state={callback_state}",
+    )
+
+    assert result["status"] == "completed"
+    assert database.load_credentials(9)["organization_id"] == "org-team"
 
 
 def test_scan_does_not_retry_replaced_account(database, settings):

@@ -257,6 +257,93 @@ def test_click_action_submits_the_active_field_before_scanning_page_buttons():
     assert field.pressed == [("Enter", 3000)]
 
 
+def test_email_verification_prefers_password_login_before_mailbox_code(settings):
+    class Element:
+        def __init__(self, page, kind):
+            self.page = page
+            self.kind = kind
+
+        def is_visible(self, timeout=None):
+            return (
+                self.kind in {"code", "password-link"} and self.page.state == "email-verification"
+            ) or (self.kind == "password" and self.page.state == "password")
+
+        def is_enabled(self, timeout=None):
+            return True
+
+        def get_attribute(self, name):
+            if self.kind == "password-link" and name == "href":
+                return "/log-in/password?auth_page=opaque"
+            return None
+
+        def inner_text(self):
+            return "Continue with password" if self.kind == "password-link" else ""
+
+        def click(self, **kwargs):
+            assert self.kind == "password-link"
+            self.page.state = "password"
+            self.page.url = "https://auth.openai.com/log-in/password?auth_page=opaque"
+
+        def fill(self, value):
+            assert self.kind == "password"
+            self.page.passwords.append(value)
+
+        def press(self, key, timeout=None):
+            assert self.kind == "password"
+            assert key == "Enter"
+            self.page.url = "http://localhost:1455/auth/callback?code=ok&state=ok"
+
+    class Locator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+
+        def count(self):
+            return int(self.selector in {
+                "body",
+                "input[autocomplete='one-time-code']",
+                "a[href*='/log-in/password']",
+                "input[type='password']",
+            })
+
+        def nth(self, index):
+            kinds = {
+                "input[autocomplete='one-time-code']": "code",
+                "a[href*='/log-in/password']": "password-link",
+                "input[type='password']": "password",
+            }
+            return Element(self.page, kinds[self.selector])
+
+        def inner_text(self, timeout=None):
+            if self.page.state == "email-verification":
+                return "Check your email. Enter the verification code we sent you."
+            return "Enter your password"
+
+    class Page:
+        def __init__(self):
+            self.url = "https://auth.openai.com/email-verification?auth_page=opaque"
+            self.state = "email-verification"
+            self.passwords = []
+
+        def title(self):
+            return "Sign in"
+
+        def locator(self, selector):
+            return Locator(self, selector)
+
+        def wait_for_timeout(self, milliseconds):
+            return None
+
+    page = Page()
+    runner = AutomaticOAuthRunner(settings)
+    material = NoteCredentials(email="owner@example.com", openai_password="gpt-pass")
+
+    runner._complete_login(page, None, material, datetime.now(timezone.utc))
+
+    assert page.passwords == ["gpt-pass"]
+    assert runner._is_callback(page.url)
+
+
 def test_auth_response_diagnostic_omits_query_and_redacts_challenge_id():
     response = SimpleNamespace(
         url=(

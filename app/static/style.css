@@ -243,6 +243,10 @@ tr:hover td { background: var(--paper-soft); }
 .button.danger { border-color: #e3b9b9; color: var(--red); }
 .button.danger:hover:not(:disabled) { background: #fff1f1; border-color: var(--red); }
 .account-delete-status { min-height: 16px; margin: 0 20px 8px; font-size: var(--font-label); overflow-wrap: anywhere; }
+.account-groups { display: inline-block; max-width: 220px; overflow-wrap: anywhere; }
+.switch-label { align-items: center; display: inline-flex; font-size: var(--font-label); gap: 7px; margin: 0; white-space: nowrap; }
+.switch-label input { accent-color: var(--teal); height: 16px; margin: 0; width: 16px; }
+#group-policies-body select { margin: 0; min-width: 110px; padding: 6px 8px; width: auto; }
 .selection-column { text-align: center; width: 38px; }
 .selection-column input { accent-color: var(--teal); margin: 0; }
 .evidence-needed { color: var(--orange); font-size: var(--font-micro); margin-top: 4px; }
@@ -272,6 +276,8 @@ dialog::backdrop { background: rgba(14, 27, 34, .48); }
 .dialog-live-status { color: var(--teal-dark); font-size: var(--font-meta); }
 .auth-link { color: var(--teal-dark); display: block; font-weight: 750; margin-top: 20px; overflow-wrap: anywhere; }
 .materials-grid { display: grid; gap: 0 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.account-create-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.batch-enrollment-errors { color: var(--red); font-size: var(--font-meta); margin: 10px 0 0; max-height: 130px; overflow: auto; padding-left: 20px; }
 .materials-grid label { min-width: 0; }
 .dialog-actions { justify-content: flex-end; margin-top: 22px; }
 .task-meta { background: var(--paper-soft); border: 1px solid var(--line); border-radius: 5px; color: var(--muted); display: grid; gap: 10px 16px; grid-template-columns: repeat(3, 1fr); margin: 18px 0; padding: 12px; }

@@ -31,6 +31,53 @@ def test_health_login_and_dashboard(settings):
         assert dashboard.json()["sync"]["status"] == "never"
 
 
+def test_accounts_endpoint_includes_accounts_beyond_default_database_page(settings):
+    with TestClient(create_app(settings)) as client:
+        runtime = client.app.state.runtime
+        for account_id in range(1, 202):
+            runtime.db.upsert_account_snapshot(
+                {"sub2api_account_id": account_id, "status": "healthy"}
+            )
+        runtime.db.replace_account_groups(201, [{"id": 15, "name": "team"}])
+
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        response = client.get(
+            "/api/v1/accounts?group_id=15",
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+        last_account = next(item for item in response.json()["items"] if item["sub2api_account_id"] == 201)
+        assert last_account["groups"] == [
+            {
+                "group_id": 15,
+                "name": "team",
+                "auto_relogin_enabled": 0,
+                "scan_interval_seconds": 86400,
+                "last_relogin_scan_at": None,
+            }
+        ]
+
+
+def test_accounts_endpoint_filters_by_sub2api_group(settings):
+    with TestClient(create_app(settings)) as client:
+        runtime = client.app.state.runtime
+        runtime.db.upsert_account_snapshot({"sub2api_account_id": 501, "email": "team@example.com"})
+        runtime.db.upsert_account_snapshot({"sub2api_account_id": 502, "email": "other@example.com"})
+        runtime.db.replace_account_groups(501, [{"id": 15, "name": "team"}])
+
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        response = client.get(
+            "/api/v1/accounts?group_id=15",
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+        assert [item["sub2api_account_id"] for item in response.json()["items"]] == [501]
+
+
 def test_mailbox_pool_hides_password_until_explicit_secret_request(settings):
     with TestClient(create_app(settings)) as client:
         login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})

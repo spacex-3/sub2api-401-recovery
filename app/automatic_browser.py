@@ -254,6 +254,7 @@ class AutomaticOAuthRunner:
         password_submitted = False
         email_code_used = False
         email_code_submitted_at = 0.0
+        password_fallback_attempted = False
         totp_submitted_code = ""
         totp_submitted_at = 0.0
         totp_retry_count = 0
@@ -359,6 +360,21 @@ class AutomaticOAuthRunner:
                     stage=stage,
                     retryable=True,
                 )
+
+            if not password_fallback_attempted and self._switch_email_verification_to_password(page):
+                self._notify(
+                    on_stage,
+                    "openai_password",
+                    "OpenAI requested email verification; switching to password sign-in",
+                )
+                password_fallback_attempted = True
+                password_submitted = False
+                otp_kind = ""
+                last_action_signature = None
+                last_page_signature = None
+                last_page_changed_at = time.monotonic()
+                page.wait_for_timeout(800)
+                continue
 
             if self._has_visible_input(
                 page,
@@ -707,8 +723,9 @@ class AutomaticOAuthRunner:
             "--remote-debugging-address=127.0.0.1",
             "--remote-allow-origins=*",
         ]
-        if os.geteuid() == 0:
-            command.append("--no-sandbox")
+        # ARM hosts commonly disallow unprivileged user namespaces. The worker
+        # already runs under a dedicated, systemd-confined service account.
+        command.append("--no-sandbox")
         if headless:
             command.append("--headless=new")
         if proxy:
@@ -1005,6 +1022,55 @@ class AutomaticOAuthRunner:
             page,
             ("allow", "authorize", "approve", "continue", "next", "submit", "log in", "sign in"),
         )
+
+    @staticmethod
+    def _switch_email_verification_to_password(page: Any) -> bool:
+        try:
+            if urlparse(str(page.url)).path.rstrip("/") != "/email-verification":
+                return False
+        except Exception:
+            return False
+
+        selectors = ("a[href*='/log-in/password']", "button", "[role='button']", "a[href]")
+        password_labels = (
+            "continue with password",
+            "use password",
+            "password instead",
+            "log in with password",
+            "sign in with password",
+            "使用密码",
+            "改用密码",
+            "密码登录",
+        )
+        for selector in selectors:
+            locator = page.locator(selector)
+            for index in range(locator.count()):
+                candidate = locator.nth(index)
+                try:
+                    if not candidate.is_visible(timeout=1000) or not candidate.is_enabled(timeout=1000):
+                        continue
+                    href = str(candidate.get_attribute("href") or "")
+                    label = " ".join(
+                        filter(
+                            None,
+                            (
+                                candidate.inner_text(),
+                                candidate.get_attribute("aria-label"),
+                                candidate.get_attribute("value"),
+                            ),
+                        )
+                    ).lower()
+                except Exception:
+                    continue
+                password_href = urlparse(href).path.rstrip("/") == "/log-in/password"
+                password_label = any(marker in label for marker in password_labels)
+                if password_href or (password_label and "forgot" not in label and "reset" not in label):
+                    try:
+                        candidate.click(force=True, timeout=3000)
+                        return True
+                    except Exception:
+                        continue
+        return False
 
     @staticmethod
     def _click_matching(page: Any, words: tuple[str, ...]) -> bool:

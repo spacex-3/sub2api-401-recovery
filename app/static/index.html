@@ -6,7 +6,7 @@
     <title>401 Recovery | Sub2API</title>
     <meta name="theme-color" content="#0d7d79" />
     <link rel="icon" type="image/svg+xml" href="/static/logo.svg?v=branding-refresh" />
-    <link rel="stylesheet" href="/static/style.css?v=region-blocked" />
+    <link rel="stylesheet" href="/static/style.css?v=group-policies" />
   </head>
   <body>
     <div id="login-view" class="login-shell">
@@ -28,6 +28,7 @@
             <nav class="main-nav">
               <button class="nav-item active" type="button" data-view-target="console"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M9 22v-6h6v6"/></svg></span><span>恢复控制台</span></button>
               <button class="nav-item" type="button" data-view-target="accounts"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span><span>账号</span></button>
+              <button class="nav-item" type="button" data-view-target="group-policies"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1"/><rect x="3" y="15" width="18" height="5" rx="1"/><path d="M7 9v6M17 9v6"/></svg></span><span>分组策略</span></button>
               <button class="nav-item" type="button" data-view-target="mailboxes"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg></span><span>邮箱池</span></button>
               <button class="nav-item" type="button" data-view-target="logs"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg></span><span>恢复日志</span></button>
               <button class="nav-item" type="button" data-view-target="settings"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.8 1.8-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V20h-2.55v-.1a1.7 1.7 0 0 0-1.03-1.56 1.7 1.7 0 0 0-1.88.34l-.06.06-1.8-1.8.06-.06A1.7 1.7 0 0 0 8.1 15a1.7 1.7 0 0 0-1.56-1.03H6.4v-2.55h.14A1.7 1.7 0 0 0 8.1 10.4a1.7 1.7 0 0 0-.34-1.88L7.7 8.46l1.8-1.8.06.06a1.7 1.7 0 0 0 1.88.34 1.7 1.7 0 0 0 1.03-1.56V5.4h2.55v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06 1.8 1.8-.06.06a1.7 1.7 0 0 0-.34 1.88 1.7 1.7 0 0 0 1.56 1.03h.14v2.55h-.14A1.7 1.7 0 0 0 19.4 15Z"/></svg></span><span>运行配置</span></button>
@@ -45,7 +46,7 @@
             <section id="metrics" class="metrics-grid"></section>
             <section class="console-workbench" aria-label="账号恢复工作台">
               <div class="console-pane account-picker-pane">
-                <div class="pane-heading"><div><h3 id="console-account-heading">需要处理</h3></div><div class="pane-heading-actions"><span id="console-account-count" class="pane-count">0 项</span><button id="new-account-button" class="button secondary" type="button">新增账号</button></div></div>
+                <div class="pane-heading"><div><h3 id="console-account-heading">需要处理</h3></div><div class="pane-heading-actions"><span id="console-account-count" class="pane-count">0 项</span><div class="account-create-actions"><button id="batch-account-button" class="button secondary" type="button">批量导入</button><button id="new-account-button" class="button secondary" type="button">新增账号</button></div></div></div>
                 <div class="console-tools"><input id="console-account-search" type="search" placeholder="搜索邮箱或 ID" aria-label="搜索工作台账号" /><select id="console-account-filter" aria-label="按账号分组筛选"><option value="attention">需要处理</option><option value="">全部账号</option><option value="processing">处理中</option><option value="normal">正常账号</option></select></div>
                 <div id="console-account-list" class="console-account-list"></div>
                 <div id="console-accounts-empty" class="empty hidden">没有匹配账号。</div>
@@ -64,10 +65,16 @@
           </section>
 
           <section id="view-accounts" class="view-section content-section hidden">
-            <div class="section-heading compact-heading"><div><h3>账号</h3></div><div class="section-tools"><input id="account-search" type="search" placeholder="搜索邮箱或 ID" aria-label="搜索账号" /><select id="account-filter" aria-label="按账号分组筛选"><option value="">全部账号</option><option value="attention">需要处理</option><option value="processing">处理中</option><option value="normal">正常账号</option></select><button id="delete-disabled-selected" class="button danger" type="button" disabled>删除已选停用账号（0）</button></div></div>
+            <div class="section-heading compact-heading"><div><h3>账号</h3></div><div class="section-tools"><input id="account-search" type="search" placeholder="搜索邮箱或 ID" aria-label="搜索账号" /><select id="account-group-filter" aria-label="按 Sub2API 分组筛选"><option value="">全部 Sub2API 分组</option></select><select id="account-filter" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="attention">需要处理</option><option value="processing">处理中</option><option value="normal">正常账号</option></select><button id="delete-disabled-selected" class="button danger" type="button" disabled>删除已选停用账号（0）</button></div></div>
             <p id="account-delete-status" class="muted account-delete-status" role="status"></p>
-            <div class="table-wrap"><table><thead><tr id="accounts-head"><th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th><th>账号</th><th>Sub2API ID</th><th>状态</th><th>自动登录材料</th><th>凭据</th><th>最近 401</th><th>操作</th></tr></thead><tbody id="accounts-body"></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr id="accounts-head"><th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th><th>账号</th><th>分组</th><th>Sub2API ID</th><th>状态</th><th>自动登录材料</th><th>凭据</th><th>最近 401</th><th>操作</th></tr></thead><tbody id="accounts-body"></tbody></table></div>
             <div id="accounts-empty" class="empty hidden">还没有同步到 OpenAI OAuth 账号。</div>
+          </section>
+
+          <section id="view-group-policies" class="view-section content-section hidden">
+            <div class="section-heading compact-heading"><div><h3>分组策略</h3><p class="muted">仅已启用的分组会按周期自动检测并在认证失效时重新登录。</p></div></div>
+            <div class="table-wrap"><table><thead><tr><th>Sub2API 分组</th><th>账号数</th><th>自动重登</th><th>扫描周期</th><th>上次周期扫描</th><th>操作</th></tr></thead><tbody id="group-policies-body"></tbody></table></div>
+            <div id="group-policies-empty" class="empty hidden">正在等待账号同步分组信息。</div>
           </section>
 
           <section id="view-logs" class="view-section content-section hidden">
@@ -143,6 +150,17 @@
       </form>
     </dialog>
 
+    <dialog id="batch-enrollment-dialog">
+      <form method="dialog" class="dialog-panel compact" id="batch-enrollment-form">
+        <div class="dialog-heading"><h3>批量导入已有账号材料</h3><button class="icon-button" type="button" id="close-batch-enrollment" aria-label="关闭">×</button></div>
+        <label>本地 TXT<input id="batch-enrollment-file" type="file" accept=".txt,text/plain" /></label>
+        <label>账号----密码----2FA<textarea id="batch-enrollment-source" rows="8" spellcheck="false" placeholder="账号----密码----2FA"></textarea></label>
+        <div class="dialog-actions"><button class="button secondary" value="cancel" type="button" id="cancel-batch-enrollment">取消</button><button class="button primary" type="submit" id="submit-batch-enrollment">导入材料</button></div>
+        <p id="batch-enrollment-status" class="muted" role="status"></p>
+        <ul id="batch-enrollment-errors" class="batch-enrollment-errors hidden"></ul>
+      </form>
+    </dialog>
+
     <dialog id="task-dialog">
       <form method="dialog" class="dialog-panel wide" id="task-form">
         <div class="dialog-heading"><h3 id="task-title">任务详情</h3><div class="dialog-heading-actions"><span id="task-dialog-status" class="dialog-live-status" aria-live="polite"></span><button class="icon-button" value="cancel" aria-label="关闭">×</button></div></div>
@@ -176,6 +194,6 @@
         <div class="dialog-actions"><button id="check-update" class="button secondary" type="button">检查更新</button><a id="release-link" class="button quiet hidden" target="_blank" rel="noreferrer">发行说明</a><button id="start-update" class="button primary" type="button" disabled>立即更新</button></div>
       </form>
     </dialog>
-    <script src="/static/app.js?v=region-blocked" defer></script>
+    <script src="/static/app.js?v=passive-recovery-v2" defer></script>
   </body>
 </html>

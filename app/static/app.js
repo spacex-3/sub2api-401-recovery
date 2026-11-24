@@ -1,11 +1,11 @@
 const savedTheme = localStorage.getItem("recovery_theme") === "dark" ? "dark" : "light";
 document.documentElement.dataset.theme = savedTheme;
-const state = { token: localStorage.getItem("recovery_token") || "", accounts: [], tasks: [], mailboxes: [], mailboxSecrets: new Map(), mailboxVerificationStarting: false, selectedVerificationEmail: "", editingMailboxId: "", reauthSession: null, materialsAccountId: "", accountEnrollmentId: localStorage.getItem("recovery_account_enrollment") || "", accountEnrollmentTimer: null, profiles: [], activeProfileId: null, sync: { status: "never" }, update: null, lastUpdatedAt: null, busyActions: new Set(), selectedDisabledAccountIds: new Set(), accountSort: { key: "id", direction: "asc" }, selectedAccountId: "", selectedTask: null, recoveryPreviewSignature: "", activeView: localStorage.getItem("recovery_view") || "console" };
+const state = { token: localStorage.getItem("recovery_token") || "", accounts: [], tasks: [], mailboxes: [], accountGroups: [], mailboxSecrets: new Map(), mailboxVerificationStarting: false, selectedVerificationEmail: "", editingMailboxId: "", reauthSession: null, materialsAccountId: "", accountEnrollmentId: localStorage.getItem("recovery_account_enrollment") || "", accountEnrollmentTimer: null, profiles: [], activeProfileId: null, sync: { status: "never" }, update: null, lastUpdatedAt: null, busyActions: new Set(), selectedDisabledAccountIds: new Set(), accountSort: { key: "id", direction: "asc" }, selectedAccountId: "", selectedTask: null, recoveryPreviewSignature: "", activeView: localStorage.getItem("recovery_view") || "console" };
 const $ = (selector) => document.querySelector(selector);
-const DASHBOARD_REFRESH_MS = 10000;
+const DASHBOARD_REFRESH_MS = 30000;
 const TASK_DETAIL_REFRESH_MS = 2000;
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
-const TERMINAL_TASK_STATUSES = new Set(["succeeded", "failed", "skipped"]);
+const TERMINAL_TASK_STATUSES = new Set(["succeeded", "failed", "skipped", "manual_required"]);
 const DIRECT_OAUTH_401_MESSAGE = "Sub2API confirmed OAuth 401; starting OAuth reauthorization";
 const LEGACY_DIRECT_OAUTH_401_MESSAGE = "Sub2API confirmed 401; skipping native and refresh-token attempts and starting a new OAuth flow";
 const RECOVERY_FLOW = [
@@ -647,10 +647,13 @@ function collectSettings() {
 async function loadAll() {
   if (dashboardLoadInFlight) return dashboardLoadInFlight;
   dashboardLoadInFlight = (async () => {
-    const [dashboard, accounts, tasks, mailboxes] = await Promise.all([api("/api/v1/dashboard"), api("/api/v1/accounts"), api("/api/v1/tasks?limit=80"), api("/api/v1/mailboxes")]);
+    const selectedGroupId = $("#account-group-filter")?.value || "";
+    const accountsPath = `/api/v1/accounts?limit=200${selectedGroupId ? `&group_id=${encodeURIComponent(selectedGroupId)}` : ""}`;
+    const [dashboard, accounts, tasks, mailboxes, accountGroups] = await Promise.all([api("/api/v1/dashboard"), api(accountsPath), api("/api/v1/tasks?limit=80"), api("/api/v1/mailboxes"), api("/api/v1/account-groups")]);
     state.accounts = accounts.items || [];
     state.tasks = tasks.items || [];
     state.mailboxes = mailboxes.items || [];
+    state.accountGroups = accountGroups.items || dashboard.account_groups || [];
     for (const accountId of state.selectedDisabledAccountIds) {
       const account = state.accounts.find((item) => String(item.sub2api_account_id) === accountId);
       if (!account || !isDeletionEligible(account)) state.selectedDisabledAccountIds.delete(accountId);
@@ -661,6 +664,7 @@ async function loadAll() {
     renderSync(dashboard.sync || {});
     renderConsole();
     renderAccounts();
+    renderAccountGroups();
     renderMailboxes();
     renderTasks();
     const latestSelectedTask = latestTaskForAccount(state.selectedAccountId);
@@ -709,7 +713,20 @@ function accountGroupForUi(account) {
 }
 
 function accountSecondaryText(account) {
-  return isRateLimitedAccount(account) ? (account.plan_type || "OpenAI OAuth") : (account.failure_reason || account.plan_type || "OpenAI OAuth");
+  const groups = (account.groups || []).map((group) => group.name).filter(Boolean).join(" · ");
+  const detail = isRateLimitedAccount(account) ? (account.plan_type || "OpenAI OAuth") : (account.failure_reason || account.plan_type || "OpenAI OAuth");
+  return groups ? `${groups} · ${detail}` : detail;
+}
+
+function accountGroupNames(account) {
+  return (account.groups || []).map((group) => group.name).filter(Boolean).join("、") || "未分组";
+}
+
+function renderAccountGroupFilter() {
+  const select = $("#account-group-filter");
+  const selected = select.value;
+  select.innerHTML = `<option value="">全部 Sub2API 分组</option>${state.accountGroups.map((group) => `<option value="${escapeHtml(group.group_id)}">${escapeHtml(group.name)}（${escapeHtml(group.account_count)}）</option>`).join("")}`;
+  select.value = state.accountGroups.some((group) => String(group.group_id) === selected) ? selected : "";
 }
 
 function accountPriority(account) {
@@ -940,7 +957,7 @@ function renderRecoveryInspector() {
 }
 
 function showView(view) {
-  const views = { console: "#view-console", accounts: "#view-accounts", mailboxes: "#view-mailboxes", logs: "#view-logs", settings: "#settings-section" };
+  const views = { console: "#view-console", accounts: "#view-accounts", "group-policies": "#view-group-policies", mailboxes: "#view-mailboxes", logs: "#view-logs", settings: "#settings-section" };
   const target = views[view] ? view : "console";
   state.activeView = target;
   localStorage.setItem("recovery_view", target);
@@ -948,6 +965,7 @@ function showView(view) {
   document.querySelectorAll("[data-view-target]").forEach((button) => button.classList.toggle("active", button.dataset.viewTarget === target));
   if (target === "console") renderConsole();
   if (target === "accounts") renderAccounts();
+  if (target === "group-policies") renderAccountGroups();
   if (target === "mailboxes") renderMailboxes();
   if (target === "logs") renderTasks();
 }
@@ -1014,9 +1032,12 @@ function selectAccount(accountId) {
 
 function renderAccounts() {
   const filter = $("#account-filter").value;
+  renderAccountGroupFilter();
+  const selectedGroupId = $("#account-group-filter").value;
   const search = $("#account-search").value.trim().toLowerCase();
   const items = state.accounts.filter(isVisibleAccount).filter((item) => {
     if (filter && accountGroupForUi(item) !== filter) return false;
+    if (selectedGroupId && !(item.groups || []).some((group) => String(group.group_id) === selectedGroupId)) return false;
     if (!search) return true;
     return [item.email, item.username, item.sub2api_account_id].some((value) => String(value ?? "").toLowerCase().includes(search));
   }).sort((left, right) => compareAccountValues(left, right, state.accountSort.key, state.accountSort.direction) || compareAccountValues(left, right, "id"));
@@ -1024,6 +1045,7 @@ function renderAccounts() {
   $("#accounts-head").innerHTML = [
     '<th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th>',
     accountSortHeader("account", ACCOUNT_SORT_LABELS.account),
+    "<th>分组</th>",
     accountSortHeader("id", ACCOUNT_SORT_LABELS.id),
     accountSortHeader("status", ACCOUNT_SORT_LABELS.status),
     accountSortHeader("materials", ACCOUNT_SORT_LABELS.materials),
@@ -1042,6 +1064,7 @@ function renderAccounts() {
     return `<tr>
     <td class="selection-column">${eligible ? `<input type="checkbox" data-delete-disabled-account="${escapeHtml(accountId)}" aria-label="选择已确认停用账号 ${escapeHtml(accountId)}" ${state.selectedDisabledAccountIds.has(accountId) ? "checked" : ""} />` : ""}</td>
     <td><div class="account-name">${escapeHtml(account.email || account.username || "未命名账号")}</div><div class="account-sub">${escapeHtml(accountSecondaryText(account))}</div></td>
+    <td><span class="account-groups">${escapeHtml(accountGroupNames(account))}</span></td>
     <td><code>${escapeHtml(account.sub2api_account_id)}</code></td>
     <td>${stateBadge(accountStatusForUi(account))}${needsScreenshotReview ? '<div class="account-sub evidence-needed">需重新核验截图</div>' : ""}</td>
     <td>${materialStatus(account)}</td>
@@ -1051,6 +1074,39 @@ function renderAccounts() {
   </tr>`;
   }).join("");
   updateDisabledAccountSelectionControls(visibleEligible);
+}
+
+function renderAccountGroups() {
+  const body = $("#group-policies-body");
+  const groups = state.accountGroups || [];
+  $("#group-policies-empty").classList.toggle("hidden", groups.length > 0);
+  body.innerHTML = groups.map((group) => `<tr>
+    <td><strong>${escapeHtml(group.name)}</strong><div class="account-sub">#${escapeHtml(group.group_id)}</div></td>
+    <td>${escapeHtml(group.account_count)}</td>
+    <td><label class="switch-label"><input type="checkbox" data-group-enabled="${escapeHtml(group.group_id)}" ${group.auto_relogin_enabled ? "checked" : ""} /><span>${group.auto_relogin_enabled ? "已启用" : "已关闭"}</span></label></td>
+    <td><select data-group-interval="${escapeHtml(group.group_id)}" ${group.auto_relogin_enabled ? "" : "disabled"}><option value="300">5 分钟</option><option value="900">15 分钟</option><option value="3600">1 小时</option><option value="21600">6 小时</option><option value="86400">24 小时</option><option value="604800">7 天</option></select></td>
+    <td>${escapeHtml(formatDate(group.last_relogin_scan_at))}</td>
+    <td><button class="mini-button" type="button" data-save-group-policy="${escapeHtml(group.group_id)}">保存</button></td>
+  </tr>`).join("");
+  groups.forEach((group) => {
+    const select = body.querySelector(`[data-group-interval="${CSS.escape(String(group.group_id))}"]`);
+    if (select) select.value = [300, 900, 3600, 21600, 86400, 604800].includes(Number(group.scan_interval_seconds)) ? String(group.scan_interval_seconds) : "86400";
+  });
+}
+
+async function saveAccountGroupPolicy(groupId) {
+  const enabled = document.querySelector(`[data-group-enabled="${CSS.escape(String(groupId))}"]`).checked;
+  const interval = Number(document.querySelector(`[data-group-interval="${CSS.escape(String(groupId))}"]`).value);
+  const button = document.querySelector(`[data-save-group-policy="${CSS.escape(String(groupId))}"]`);
+  button.disabled = true;
+  try {
+    await api(`/api/v1/account-groups/${encodeURIComponent(groupId)}/policy`, { method: "PUT", body: JSON.stringify({ auto_relogin_enabled: enabled, scan_interval_seconds: interval }) });
+    await loadAll();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function mailboxSourceLabel(mailbox) {
@@ -1449,6 +1505,56 @@ function openAccountEnrollment() {
   }
 }
 
+function openBatchEnrollment() {
+  $("#batch-enrollment-form").reset();
+  $("#batch-enrollment-status").textContent = "";
+  $("#batch-enrollment-errors").replaceChildren();
+  $("#batch-enrollment-errors").classList.add("hidden");
+  $("#batch-enrollment-dialog").showModal();
+}
+
+function renderBatchEnrollmentErrors(rejected) {
+  const list = $("#batch-enrollment-errors");
+  list.replaceChildren();
+  for (const item of rejected.slice(0, 10)) {
+    const row = document.createElement("li");
+    row.textContent = `第 ${item.line} 行：${item.reason}`;
+    list.append(row);
+  }
+  if (rejected.length > 10) {
+    const row = document.createElement("li");
+    row.textContent = `其余 ${rejected.length - 10} 行未显示。`;
+    list.append(row);
+  }
+  list.classList.toggle("hidden", !rejected.length);
+}
+
+async function submitBatchEnrollment(event) {
+  event.preventDefault();
+  const file = $("#batch-enrollment-file").files[0];
+  const source = file ? await file.text() : $("#batch-enrollment-source").value;
+  if (!source.trim()) {
+    $("#batch-enrollment-status").textContent = "请选择包含账号材料的 TXT 文件。";
+    return;
+  }
+  const submit = $("#submit-batch-enrollment");
+  submit.disabled = true;
+  $("#batch-enrollment-status").textContent = "正在导入材料...";
+  $("#batch-enrollment-errors").classList.add("hidden");
+  try {
+    const result = await api("/api/v1/account-enrollments/batch", { method: "POST", body: JSON.stringify({ source }) });
+    $("#batch-enrollment-source").value = "";
+    $("#batch-enrollment-file").value = "";
+    $("#batch-enrollment-status").textContent = `已更新 ${result.updated.length} 个账号；${result.rejected.length} 行未导入。`;
+    renderBatchEnrollmentErrors(result.rejected);
+    await loadAll();
+  } catch (error) {
+    $("#batch-enrollment-status").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+}
+
 function renderAccountEnrollment(enrollment) {
   $("#enrollment-progress").classList.remove("hidden");
   $("#enrollment-fields").classList.add("hidden");
@@ -1746,6 +1852,19 @@ $("#open-selected-logs").addEventListener("click", async () => {
 });
 $("#account-search").addEventListener("input", renderAccounts);
 $("#account-filter").addEventListener("change", renderAccounts);
+$("#account-group-filter").addEventListener("change", () => { loadAll().catch((error) => { alert(error.message); }); });
+$("#group-policies-body").addEventListener("change", (event) => {
+  const checkbox = event.target.closest("input[data-group-enabled]");
+  if (!checkbox) return;
+  const select = document.querySelector(`[data-group-interval="${CSS.escape(checkbox.dataset.groupEnabled)}"]`);
+  if (select) select.disabled = !checkbox.checked;
+  const label = checkbox.closest(".switch-label")?.querySelector("span");
+  if (label) label.textContent = checkbox.checked ? "已启用" : "已关闭";
+});
+$("#group-policies-body").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-save-group-policy]");
+  if (button) saveAccountGroupPolicy(button.dataset.saveGroupPolicy);
+});
 $("#delete-disabled-selected").addEventListener("click", deleteSelectedDisabledAccounts);
 $("#accounts-head").addEventListener("change", (event) => {
   if (event.target.id !== "select-all-disabled") return;
@@ -1781,7 +1900,11 @@ $("#task-logs").addEventListener("click", (event) => {
 });
 $("#complete-auth").addEventListener("click", completeReauth);
 $("#new-account-button").addEventListener("click", openAccountEnrollment);
+$("#batch-account-button").addEventListener("click", openBatchEnrollment);
 $("#account-enrollment-form").addEventListener("submit", submitAccountEnrollment);
+$("#batch-enrollment-form").addEventListener("submit", submitBatchEnrollment);
+$("#cancel-batch-enrollment").addEventListener("click", () => $("#batch-enrollment-dialog").close("cancel"));
+$("#close-batch-enrollment").addEventListener("click", () => $("#batch-enrollment-dialog").close("cancel"));
 $("#new-enrollment").addEventListener("click", resetAccountEnrollmentForm);
 $("#close-enrollment").addEventListener("click", () => $("#account-enrollment-dialog").close("cancel"));
 $("#close-enrollment-icon").addEventListener("click", () => $("#account-enrollment-dialog").close("cancel"));

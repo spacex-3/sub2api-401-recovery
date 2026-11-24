@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .account_import import parse_account_enrollment_text
 from .auth import auth_dependency, login
 from .config import (
     DASHBOARD_SETTING_DEFINITIONS,
@@ -62,6 +63,15 @@ class AccountEnrollmentCreate(BaseModel):
     openai_password: str = Field(min_length=1, max_length=1000)
     totp_secret: str = Field(default="", max_length=500)
     name: str = Field(default="", max_length=120)
+
+
+class AccountEnrollmentBatchCreate(BaseModel):
+    source: str = Field(min_length=1, max_length=200_000)
+
+
+class AccountGroupPolicyUpdate(BaseModel):
+    auto_relogin_enabled: bool
+    scan_interval_seconds: int = Field(ge=300, le=2_592_000)
 
 
 class MailboxPayload(BaseModel):
@@ -312,7 +322,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return {
             "summary": rt.db.dashboard_summary(),
-            "accounts": rt.coordinator.accounts_view()[:20],
+            "accounts": rt.coordinator.accounts_view(limit=20),
+            "account_groups": rt.db.list_account_groups(),
             "sync": rt.db.scan_status(),
         }
 
@@ -379,13 +390,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/accounts")
     def accounts(
         status_filter: str = Query(default="", alias="status"),
+        group_id: int | None = Query(default=None, ge=1),
+        limit: int = Query(default=200, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
         rt: AppRuntime = Depends(runtime),
         _: SessionToken = Depends(auth_required),
     ) -> dict[str, Any]:
-        items = rt.coordinator.accounts_view()
+        items = rt.coordinator.accounts_view(limit=limit, offset=offset, group_id=group_id)
         if status_filter:
             items = [item for item in items if item.get("status") == status_filter]
+        return {"items": items, "total": rt.db.count_accounts(group_id=group_id)}
+
+    @app.get("/api/v1/account-groups")
+    def account_groups(
+        rt: AppRuntime = Depends(runtime),
+        _: SessionToken = Depends(auth_required),
+    ) -> dict[str, Any]:
+        items = rt.db.list_account_groups()
         return {"items": items, "total": len(items)}
+
+    @app.put("/api/v1/account-groups/{group_id}/policy")
+    def update_account_group_policy(
+        group_id: int,
+        payload: AccountGroupPolicyUpdate,
+        rt: AppRuntime = Depends(runtime),
+        _: SessionToken = Depends(auth_required),
+    ) -> dict[str, Any]:
+        try:
+            return rt.db.update_account_group_policy(
+                group_id,
+                auto_relogin_enabled=payload.auto_relogin_enabled,
+                scan_interval_seconds=payload.scan_interval_seconds,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="分组不存在") from exc
 
     @app.get("/api/v1/mailboxes")
     def mailboxes(
@@ -511,6 +549,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/v1/account-enrollments/batch", status_code=202)
+    def create_account_enrollment_batch(
+        payload: AccountEnrollmentBatchCreate,
+        rt: AppRuntime = Depends(runtime),
+        _: SessionToken = Depends(auth_required),
+    ) -> dict[str, Any]:
+        entries, parse_errors = parse_account_enrollment_text(payload.source)
+        updated: list[dict[str, int]] = []
+        rejected = [
+            {"line": error.line_number, "reason": error.reason}
+            for error in parse_errors
+        ]
+        for entry in entries:
+            matches = rt.db.find_current_accounts_by_email(entry.email)
+            if not matches:
+                rejected.append({"line": entry.line_number, "reason": "未找到对应的现有 Sub2API 账号"})
+                continue
+            for match in matches:
+                account_id = int(match["sub2api_account_id"])
+                rt.coordinator.update_account_materials(
+                    account_id,
+                    {
+                        "email": entry.email,
+                        "openai_password": entry.openai_password,
+                        "totp_secret": entry.totp_secret,
+                    },
+                )
+                updated.append({"line": entry.line_number, "account_id": account_id})
+        return {"updated": updated, "rejected": rejected}
+
     @app.get("/api/v1/account-enrollments/{enrollment_id}")
     def account_enrollment_status(
         enrollment_id: str,
@@ -561,7 +629,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             task_id, created = rt.coordinator.enqueue_recovery(
                 account_id,
                 trigger="manual-recover",
-                force=False,
+                force=True,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

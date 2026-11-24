@@ -386,6 +386,8 @@ class RecoveryCoordinator:
             self.db.record_event("scan_started", "Sub2API account scan started", {"source": source})
             accounts = self.sub2api.list_accounts()
             found = queued = auth_failures = 0
+            due_groups = self.db.due_relogin_groups()
+            due_group_ids = {int(group["group_id"]) for group in due_groups}
             upstream_probe_candidates: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
             remote_account_ids: set[int] = set()
             for raw in accounts:
@@ -396,10 +398,20 @@ class RecoveryCoordinator:
                 found += 1
                 remote_account_ids.add(int(account_id))
                 self.db.upsert_account_snapshot(snapshot)
+                self.db.replace_account_groups(int(account_id), snapshot.get("groups") or [])
                 current = self.db.get_mapping(int(account_id)) or {}
+                account_groups = self.db.account_groups_for(int(account_id))
+                eligible_groups = [
+                    group for group in account_groups
+                    if int(group["group_id"]) in due_group_ids
+                ]
+                # Existing installations that predate Sub2API group data retain their
+                # original account-level behavior. Current Sub2API accounts have groups
+                # and therefore require an explicitly enabled group policy.
+                automatic_relogin_due = bool(eligible_groups) or not account_groups
                 local_credentials = self.db.load_credentials(int(account_id))
                 initial_material: NoteCredentials | None = None
-                if not current.get("materials_checked_at"):
+                if automatic_relogin_due and not current.get("materials_checked_at"):
                     try:
                         initial_material = self._sync_note_material(int(account_id), raw)
                     except Exception as exc:
@@ -419,6 +431,15 @@ class RecoveryCoordinator:
                     continue
                 if classification and classification.category == FailureClass.AUTH_FAILURE:
                     auth_failures += 1
+                    if not automatic_relogin_due:
+                        self.db.update_account_state(
+                            int(account_id),
+                            status="auth_failed",
+                            failure_class=classification.category.value,
+                            failure_reason=classification.reason,
+                            mark_401=True,
+                        )
+                        continue
                     try:
                         previous_material = self._material_from_credentials(
                             local_credentials,
@@ -478,7 +499,7 @@ class RecoveryCoordinator:
                         self.db.update_account_state(
                             int(account_id), status="healthy", failure_class=None, failure_reason=None
                         )
-                    if self._probe_due(current.get("last_test_at")):
+                    if automatic_relogin_due and self._probe_due(current.get("last_test_at")):
                         probe = self.sub2api.inspect_account(int(account_id))
                         probe_is_auth = bool(
                             probe.classification
@@ -543,6 +564,7 @@ class RecoveryCoordinator:
                     and snapshot.get("status") in {"active", "healthy"}
                     and str(snapshot.get("account_type") or "oauth") in {"oauth", "setup-token"}
                     and current.get("status") not in {"account_disabled", "account_replaced"}
+                    and automatic_relogin_due
                     and self._upstream_probe_due(current.get("last_upstream_probe_at"))
                 ):
                     upstream_probe_candidates.append((int(account_id), raw, current))
@@ -551,7 +573,14 @@ class RecoveryCoordinator:
                 auth_failures += int(probe_auth)
                 queued += int(probe_queued)
             removed = self.db.mark_accounts_missing(remote_account_ids)
-            result = {"found": found, "auth_failures": auth_failures, "queued": queued, "removed": removed}
+            self.db.mark_relogin_groups_scanned(due_group_ids)
+            result = {
+                "found": found,
+                "auth_failures": auth_failures,
+                "queued": queued,
+                "removed": removed,
+                "policy_groups_scanned": len(due_group_ids),
+            }
             self.db.record_event("scan_completed", "Sub2API account scan completed", result)
             return result
         except Sub2APIError as exc:
@@ -586,6 +615,7 @@ class RecoveryCoordinator:
                 account_id = int(account_id)
                 remote_account_ids.add(account_id)
                 self.db.upsert_account_snapshot(snapshot)
+                self.db.replace_account_groups(account_id, snapshot.get("groups") or [])
                 try:
                     self._sync_note_material(account_id, raw)
                 except Exception as exc:
@@ -1898,6 +1928,33 @@ class RecoveryCoordinator:
             )
             raise RecoveryFailure("OAuth response did not include refresh token")
         existing = self.db.load_credentials(int(session["sub2api_account_id"]))
+        expected_organization_id = str(existing.get("organization_id") or "").strip()
+        returned_organization_id = str(token_set.organization_id or "").strip()
+        if expected_organization_id and returned_organization_id != expected_organization_id:
+            reason = "OAuth returned a different workspace; original credentials were not changed"
+            self.db.complete_oauth_session(str(session["id"]), status="failed", error_reason=reason)
+            if task_id:
+                self.db.finish_task(
+                    task_id,
+                    status="manual_required",
+                    stage="workspace_mismatch",
+                    failure_class=FailureClass.AUTH_FAILURE.value,
+                    error_reason=reason,
+                )
+                self._log(
+                    task_id,
+                    "workspace_mismatch",
+                    "OAuth returned a different workspace; original credentials were not changed",
+                    detail={
+                        "expected_workspace_configured": True,
+                        "returned_workspace_present": bool(returned_organization_id),
+                    },
+                    level="WARNING",
+                )
+            raise RecoveryFailure(
+                reason,
+                classification=Classification(FailureClass.AUTH_FAILURE, reason, False, True),
+            )
         old_account_id = str(existing.get("chatgpt_account_id") or "")
         if old_account_id and old_account_id != token_set.chatgpt_account_id:
             replacement_id = self._create_replacement_account(
@@ -1973,7 +2030,7 @@ class RecoveryCoordinator:
         if not row:
             return None
         credentials = self.db.load_credentials(account_id)
-        return public_account(row, credentials)
+        return public_account(row, credentials, self.db.account_groups_for(account_id))
 
     def update_account_materials(self, account_id: int, values: dict[str, Any]) -> dict[str, Any]:
         row = self.db.get_mapping(account_id)
@@ -2013,8 +2070,17 @@ class RecoveryCoordinator:
             )
         return self.account_view(account_id) or {}
 
-    def accounts_view(self) -> list[dict[str, Any]]:
-        return [public_account(row, self.db.load_credentials(int(row["sub2api_account_id"]))) for row in self.db.list_accounts()]
+    def accounts_view(
+        self, *, limit: int | None = None, offset: int = 0, group_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        return [
+            public_account(
+                row,
+                self.db.load_credentials(int(row["sub2api_account_id"])),
+                self.db.account_groups_for(int(row["sub2api_account_id"])),
+            )
+            for row in self.db.list_accounts(limit=limit, offset=offset, group_id=group_id)
+        ]
 
     def delete_confirmed_disabled_accounts(self, account_ids: list[int]) -> dict[str, Any]:
         selected: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
@@ -2189,10 +2255,17 @@ def normalize_snapshot(raw: dict[str, Any]) -> dict[str, Any]:
         "email": str(raw.get("email") or credentials.get("email") or ""),
         "username": str(raw.get("name") or raw.get("username") or ""),
         "status": str(raw.get("status") or "unknown"),
+        "groups": [
+            {"id": group.get("id"), "name": group.get("name")}
+            for group in raw.get("groups", [])
+            if isinstance(group, dict)
+        ],
     }
 
 
-def public_account(row: dict[str, Any], credentials: dict[str, Any]) -> dict[str, Any]:
+def public_account(
+    row: dict[str, Any], credentials: dict[str, Any], groups: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     material = NoteCredentials(
         email=str(credentials.get("email") or row.get("email") or "").strip().lower(),
         email_password=str(credentials.get("email_password") or ""),
@@ -2236,6 +2309,7 @@ def public_account(row: dict[str, Any], credentials: dict[str, Any]) -> dict[str
         "automation_optional_missing": [
             label for label in material.missing_fields if label not in material.missing_required_fields
         ],
+        "groups": groups or [],
     }
 
 

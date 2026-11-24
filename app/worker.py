@@ -54,7 +54,9 @@ class RecoveryWorker:
                     self.coordinator.db.record_event(
                         "worker_scan_error", "Worker scan failed", {"reason": safe_error(exc)}
                     )
-                self.last_scan = now
+                # Wait the configured interval after a scan finishes. A large account
+                # inventory can take longer than the interval itself.
+                self.last_scan = time.monotonic()
             if self._material_sync_due(now):
                 try:
                     result = self.coordinator.sync_materials()
