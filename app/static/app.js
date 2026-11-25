@@ -1545,7 +1545,8 @@ async function submitBatchEnrollment(event) {
     const result = await api("/api/v1/account-enrollments/batch", { method: "POST", body: JSON.stringify({ source }) });
     $("#batch-enrollment-source").value = "";
     $("#batch-enrollment-file").value = "";
-    $("#batch-enrollment-status").textContent = `已更新 ${result.updated.length} 个账号；${result.rejected.length} 行未导入。`;
+    const deferredCount = (result.deferred || []).length;
+    $("#batch-enrollment-status").textContent = `已更新 ${result.updated.length} 个账号；已暂存 ${deferredCount} 行待匹配材料；${result.rejected.length} 行未导入。`;
     renderBatchEnrollmentErrors(result.rejected);
     await loadAll();
   } catch (error) {

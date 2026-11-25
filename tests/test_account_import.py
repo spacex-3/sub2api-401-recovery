@@ -53,6 +53,7 @@ def test_batch_enrollment_api_updates_matching_accounts_and_reports_invalid_line
         assert response.status_code == 202
         body = response.json()
         assert body["updated"] == [{"line": 1, "account_id": 45}]
+        assert body["deferred"] == []
         assert body["rejected"] == [{"line": 2, "reason": "格式应为：账号----密码----2FA"}]
         assert "openai-secret" not in response.text
         credentials = runtime.db.load_credentials(45)
@@ -88,3 +89,43 @@ def test_batch_enrollment_api_updates_all_matching_account_ids(settings):
             credentials = runtime.db.load_credentials(account_id)
             assert credentials["openai_password"] == "openai-secret"
             assert credentials["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+
+def test_batch_enrollment_api_stores_unmatched_material_until_account_appears(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post(
+            "/api/v1/auth/login", json={"username": "admin", "password": "password"}
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        runtime = client.app.state.runtime
+
+        response = client.post(
+            "/api/v1/account-enrollments/batch",
+            headers=headers,
+            json={"source": "future@example.com----future-secret----JBSWY3DPEHPK3PXP"},
+        )
+
+        assert response.status_code == 202
+        assert response.json() == {
+            "updated": [],
+            "deferred": [{"line": 1}],
+            "rejected": [],
+        }
+        assert "future-secret" not in response.text
+        with runtime.db.connect() as connection:
+            stored = connection.execute(
+                "SELECT * FROM imported_account_materials WHERE email=?",
+                ("future@example.com",),
+            ).fetchone()
+        assert stored is not None
+        assert "future-secret" not in str(dict(stored))
+        assert "JBSWY3DPEHPK3PXP" not in str(dict(stored))
+
+        runtime.db.upsert_account_snapshot(
+            {"sub2api_account_id": 48, "email": "future@example.com", "status": "active"}
+        )
+
+        credentials = runtime.db.load_credentials(48)
+        assert credentials["openai_password"] == "future-secret"
+        assert credentials["totp_secret"] == "JBSWY3DPEHPK3PXP"
+        assert runtime.db.get_mapping(48)["materials_checked_at"] is not None

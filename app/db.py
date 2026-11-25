@@ -104,6 +104,14 @@ class Database:
                     CREATE INDEX IF NOT EXISTS idx_account_group_memberships_group
                         ON account_group_memberships(group_id, sub2api_account_id);
 
+                    CREATE TABLE IF NOT EXISTS imported_account_materials (
+                        email TEXT PRIMARY KEY,
+                        openai_password_encrypted TEXT NOT NULL,
+                        totp_secret_encrypted TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
                     CREATE TABLE IF NOT EXISTS mailbox_pool (
                         id TEXT PRIMARY KEY,
                         email TEXT NOT NULL UNIQUE,
@@ -511,7 +519,9 @@ class Database:
     def upsert_account_snapshot(self, snapshot: dict[str, Any]) -> None:
         account_id = int(snapshot["sub2api_account_id"])
         now = utc_now()
+        email = str(snapshot.get("email") or "").strip().lower()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO account_mapping(
@@ -531,7 +541,7 @@ class Database:
                 (
                     account_id,
                     str(snapshot.get("account_type") or "oauth"),
-                    str(snapshot.get("email") or ""),
+                    email,
                     str(snapshot.get("username") or snapshot.get("name") or ""),
                     str(snapshot.get("status") or "unknown"),
                     now,
@@ -539,6 +549,69 @@ class Database:
                     now,
                     now,
                 ),
+            )
+            if email:
+                imported = conn.execute(
+                    """
+                    SELECT openai_password_encrypted, totp_secret_encrypted
+                    FROM imported_account_materials WHERE email=?
+                    """,
+                    (email,),
+                ).fetchone()
+                if imported:
+                    conn.execute(
+                        """
+                        UPDATE account_mapping SET
+                            openai_password_encrypted=COALESCE(
+                                openai_password_encrypted, ?
+                            ),
+                            totp_secret_encrypted=COALESCE(
+                                totp_secret_encrypted, ?
+                            ),
+                            materials_checked_at=COALESCE(materials_checked_at, ?),
+                            updated_at=?
+                        WHERE sub2api_account_id=?
+                        """,
+                        (
+                            imported["openai_password_encrypted"],
+                            imported["totp_secret_encrypted"],
+                            now,
+                            now,
+                            account_id,
+                        ),
+                    )
+            conn.commit()
+
+    def save_imported_account_material(
+        self, email: str, *, openai_password: str, totp_secret: str = ""
+    ) -> None:
+        """Encrypt materials by email for current and future Sub2API account IDs."""
+        normalized_email = str(email or "").strip().lower()
+        normalized_password = str(openai_password or "").strip()
+        normalized_totp = str(totp_secret or "").strip()
+        if not normalized_email or "@" not in normalized_email:
+            raise ValueError("login email is invalid")
+        if not normalized_password:
+            raise ValueError("OpenAI password is required")
+        now = utc_now()
+        encrypted_password = self.secret_box.encrypt(normalized_password)
+        encrypted_totp = self.secret_box.encrypt(normalized_totp) if normalized_totp else None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO imported_account_materials(
+                    email, openai_password_encrypted, totp_secret_encrypted,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    openai_password_encrypted=excluded.openai_password_encrypted,
+                    totp_secret_encrypted=COALESCE(
+                        excluded.totp_secret_encrypted,
+                        imported_account_materials.totp_secret_encrypted
+                    ),
+                    updated_at=excluded.updated_at
+                """,
+                (normalized_email, encrypted_password, encrypted_totp, now, now),
             )
 
     def replace_account_groups(self, account_id: int, groups: list[dict[str, Any]]) -> None:

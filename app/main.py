@@ -557,14 +557,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         entries, parse_errors = parse_account_enrollment_text(payload.source)
         updated: list[dict[str, int]] = []
+        deferred: list[dict[str, int]] = []
         rejected = [
             {"line": error.line_number, "reason": error.reason}
             for error in parse_errors
         ]
         for entry in entries:
+            rt.db.save_imported_account_material(
+                entry.email,
+                openai_password=entry.openai_password,
+                totp_secret=entry.totp_secret,
+            )
             matches = rt.db.find_current_accounts_by_email(entry.email)
             if not matches:
-                rejected.append({"line": entry.line_number, "reason": "未找到对应的现有 Sub2API 账号"})
+                deferred.append({"line": entry.line_number})
                 continue
             for match in matches:
                 account_id = int(match["sub2api_account_id"])
@@ -577,7 +583,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     },
                 )
                 updated.append({"line": entry.line_number, "account_id": account_id})
-        return {"updated": updated, "rejected": rejected}
+        return {"updated": updated, "deferred": deferred, "rejected": rejected}
 
     @app.get("/api/v1/account-enrollments/{enrollment_id}")
     def account_enrollment_status(

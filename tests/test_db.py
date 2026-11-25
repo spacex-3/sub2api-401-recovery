@@ -27,6 +27,25 @@ def test_credentials_are_encrypted_and_not_returned(database):
     assert database.load_credentials(8)["refresh_token"] == "refresh-secret"
 
 
+def test_preimported_material_only_fills_missing_account_material(database):
+    database.save_imported_account_material(
+        "future@example.com",
+        openai_password="imported-password",
+        totp_secret="JBSWY3DPEHPK3PXP",
+    )
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 80, "email": "future@example.com", "status": "active"}
+    )
+    assert database.load_credentials(80)["openai_password"] == "imported-password"
+
+    database.save_account_material(80, {"openai_password": "manual-password"})
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 80, "email": "future@example.com", "status": "active"}
+    )
+
+    assert database.load_credentials(80)["openai_password"] == "manual-password"
+
+
 def test_mailbox_pool_survives_account_deletion_and_keeps_password_encrypted(database):
     database.upsert_account_snapshot(
         {"sub2api_account_id": 88, "email": "mailbox@example.com", "status": "active"}
