@@ -19,9 +19,11 @@ def test_required_evidence_mount_must_not_share_database_filesystem(settings, tm
 def test_health_login_and_dashboard(settings):
     with TestClient(create_app(settings)) as client:
         assert client.get("/api/v1/healthz").status_code == 200
-        homepage = client.get("/").text
+        homepage_response = client.get("/")
+        homepage = homepage_response.text
         assert f"v{APP_VERSION}" in homepage
         assert "__APP_VERSION__" not in homepage
+        assert homepage_response.headers["cache-control"] == "no-store"
         login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
         assert login.status_code == 200
         token = login.json()["access_token"]

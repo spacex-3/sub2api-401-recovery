@@ -239,7 +239,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def index() -> HTMLResponse:
         index_path = Path(__file__).parent / "static" / "index.html"
         page = index_path.read_text(encoding="utf-8")
-        return HTMLResponse(page.replace("__APP_VERSION__", html.escape(f"v{APP_VERSION}")))
+        return HTMLResponse(
+            page.replace("__APP_VERSION__", html.escape(f"v{APP_VERSION}")),
+            headers={"Cache-Control": "no-store"},
+        )
 
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
