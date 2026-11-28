@@ -385,11 +385,36 @@ class AutomaticOAuthRunner:
                     "input[type='tel']",
                 ),
             ):
-                is_totp_prompt = _contains_any(
+                try:
+                    otp_path = urlparse(str(page.url)).path.lower().rstrip("/")
+                except Exception:
+                    otp_path = ""
+                explicit_totp_prompt = _contains_any(
                     body,
-                    ("authenticator", "two-factor", "2fa", "verification app"),
-                ) or (otp_kind == "totp" and not _contains_any(body, ("email", "inbox", "mailbox")))
-                is_email_prompt = _contains_any(body, ("email", "inbox", "mailbox", "sent you a code"))
+                    (
+                        "authenticator",
+                        "two-factor",
+                        "2fa",
+                        "verification app",
+                        "one-time authentication code",
+                    ),
+                ) or _contains_any(otp_path, ("/mfa", "totp", "authenticator"))
+                explicit_email_prompt = otp_path == "/email-verification" or _contains_any(
+                    body,
+                    (
+                        "check your email",
+                        "email verification",
+                        "sent to your email",
+                        "sent you an email",
+                        "inbox",
+                        "mailbox",
+                    ),
+                )
+                is_totp_prompt = explicit_totp_prompt or (
+                    not explicit_email_prompt
+                    and (otp_kind == "totp" or bool(material.totp_secret))
+                )
+                is_email_prompt = explicit_email_prompt or otp_kind == "email"
                 if is_totp_prompt:
                     otp_kind = "totp"
                     if not totp_submitted_code:

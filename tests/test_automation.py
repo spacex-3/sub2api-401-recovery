@@ -620,9 +620,9 @@ class FakeLocator:
 
 
 class FakeOtpPage:
-    def __init__(self, *, accept_second=False):
-        self.url = "https://auth.openai.com/u/login/verify"
-        self.body = "Enter the code from your authenticator app"
+    def __init__(self, *, accept_second=False, body="Enter the code from your authenticator app"):
+        self.url = "https://auth.openai.com/u/login/mfa"
+        self.body = body
         self.accept_second = accept_second
         self.clicks = 0
         self.submitted_codes = []
@@ -694,6 +694,22 @@ def test_rejected_totp_retries_once_with_fresh_code(settings):
     assert page.clicks == 2
     assert len(page.submitted_codes) == 2
     assert len(page.submitted_codes[0]) == 6
+    assert page.submitted_codes[1] == "654321"
+
+
+def test_mfa_path_uses_totp_when_prompt_text_is_temporarily_unavailable(settings):
+    runner = AutomaticOAuthRunner(settings)
+    runner._fresh_totp_code = lambda secret, previous, page: "654321"
+    page = FakeOtpPage(accept_second=True, body="")
+    material = NoteCredentials(
+        email="owner@example.com",
+        openai_password="gpt-pass",
+        totp_secret="JBSWY3DPEHPK3PXP",
+    )
+
+    runner._complete_login(page, None, material, datetime.now(timezone.utc))
+
+    assert page.clicks == 2
     assert page.submitted_codes[1] == "654321"
 
 
