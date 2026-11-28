@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .account_import import parse_account_enrollment_text
+from .account_import import MAX_ACCOUNT_IMPORT_SOURCE_LENGTH, parse_account_enrollment_text
 from .auth import auth_dependency, login
 from .config import (
     DASHBOARD_SETTING_DEFINITIONS,
@@ -66,7 +66,7 @@ class AccountEnrollmentCreate(BaseModel):
 
 
 class AccountEnrollmentBatchCreate(BaseModel):
-    source: str = Field(min_length=1, max_length=200_000)
+    source: str = Field(min_length=1, max_length=MAX_ACCOUNT_IMPORT_SOURCE_LENGTH)
 
 
 class AccountGroupPolicyUpdate(BaseModel):

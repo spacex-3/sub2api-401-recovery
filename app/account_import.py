@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+MAX_ACCOUNT_IMPORT_ENTRIES = 5_000
+MAX_ACCOUNT_IMPORT_SOURCE_LENGTH = 2_000_000
+
+
 @dataclass(frozen=True)
 class AccountEnrollmentLine:
     line_number: int
@@ -18,7 +22,7 @@ class AccountEnrollmentLineError:
 
 
 def parse_account_enrollment_text(
-    source: str, *, max_accounts: int = 100
+    source: str, *, max_accounts: int = MAX_ACCOUNT_IMPORT_ENTRIES
 ) -> tuple[list[AccountEnrollmentLine], list[AccountEnrollmentLineError]]:
     """Parse newline-delimited `email----password----2FA` account materials."""
     entries: list[AccountEnrollmentLine] = []

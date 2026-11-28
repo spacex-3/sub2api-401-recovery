@@ -31,6 +31,18 @@ def test_parse_account_enrollment_text_reports_bad_lines_without_echoing_them():
     ]
 
 
+def test_parse_account_enrollment_text_accepts_more_than_one_hundred_accounts():
+    source = "\n".join(
+        f"account-{index}@example.com----password-{index}----JBSWY3DPEHPK3PXP"
+        for index in range(1, 1_258)
+    )
+
+    entries, errors = parse_account_enrollment_text(source)
+
+    assert len(entries) == 1_257
+    assert errors == []
+
+
 def test_batch_enrollment_api_updates_matching_accounts_and_reports_invalid_lines(settings):
     with TestClient(create_app(settings)) as client:
         login = client.post(
