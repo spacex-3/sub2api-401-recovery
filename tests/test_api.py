@@ -80,6 +80,34 @@ def test_accounts_endpoint_filters_by_sub2api_group(settings):
         assert [item["sub2api_account_id"] for item in response.json()["items"]] == [501]
 
 
+def test_task_list_and_detail_include_current_account_groups(settings):
+    with TestClient(create_app(settings)) as client:
+        runtime = client.app.state.runtime
+        runtime.db.upsert_account_snapshot(
+            {"sub2api_account_id": 503, "email": "logs@example.com", "status": "auth_failed"}
+        )
+        runtime.db.replace_account_groups(
+            503,
+            [{"id": 6, "name": "free"}, {"id": 15, "name": "team"}],
+        )
+        task_id, _ = runtime.db.create_task(503, trigger="test")
+        login = client.post(
+            "/api/v1/auth/login", json={"username": "admin", "password": "password"}
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+        task_list = client.get("/api/v1/tasks", headers=headers)
+        task_detail = client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+
+        expected = [
+            {"group_id": 6, "name": "free"},
+            {"group_id": 15, "name": "team"},
+        ]
+        listed = next(item for item in task_list.json()["items"] if item["id"] == task_id)
+        assert listed["groups"] == expected
+        assert task_detail.json()["groups"] == expected
+
+
 def test_mailbox_pool_hides_password_until_explicit_secret_request(settings):
     with TestClient(create_app(settings)) as client:
         login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})

@@ -1343,8 +1343,27 @@ class Database:
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM recovery_tasks WHERE id = ?", (task_id,)).fetchone()
-        return dict(row) if row else None
+            row = conn.execute(
+                """
+                SELECT t.*, m.email, m.username
+                FROM recovery_tasks t
+                LEFT JOIN account_mapping m
+                    ON m.sub2api_account_id=t.sub2api_account_id
+                WHERE t.id=?
+                """,
+                (task_id,),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["groups"] = self._task_account_groups(int(item["sub2api_account_id"]))
+        return item
+
+    def _task_account_groups(self, account_id: int) -> list[dict[str, Any]]:
+        return [
+            {"group_id": int(group["group_id"]), "name": str(group["name"])}
+            for group in self.account_groups_for(account_id)
+        ]
 
     def list_tasks(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -1365,8 +1384,13 @@ class Database:
                 (limit, offset),
             ).fetchall()
         result = []
+        groups_by_account: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             item = dict(row)
+            account_id = int(item["sub2api_account_id"])
+            if account_id not in groups_by_account:
+                groups_by_account[account_id] = self._task_account_groups(account_id)
+            item["groups"] = groups_by_account[account_id]
             item["has_disabled_page_evidence"] = self.task_has_disabled_page_evidence(str(item["id"]))
             result.append(item)
         return result

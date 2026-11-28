@@ -1396,13 +1396,18 @@ function renderTasks() {
     existing.count += 1;
     if (new Date(task.created_at).getTime() > new Date(existing.task.created_at).getTime()) existing.task = task;
   });
-  const items = [...grouped.values()].filter(({ task }) => !search || [task.id, task.email, task.username, task.sub2api_account_id, task.status, task.stage, statusLabel(task.status), stageLabel(task.stage)].some((value) => String(value ?? "").toLowerCase().includes(search)));
+  const items = [...grouped.values()].filter(({ task }) => !search || [task.id, task.email, task.username, task.sub2api_account_id, taskGroupNames(task), task.status, task.stage, statusLabel(task.status), stageLabel(task.stage)].some((value) => String(value ?? "").toLowerCase().includes(search)));
   $("#tasks-empty").classList.toggle("hidden", items.length > 0);
   $("#tasks-empty").textContent = state.tasks.length && !items.length ? "没有匹配任务。" : "暂无恢复任务。";
   $("#tasks-body").innerHTML = items.map(({ task, count }) => `<tr>
-    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(stageLabel(task.stage))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
+    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(taskGroupNames(task))}</td><td>${escapeHtml(stageLabel(task.stage))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
     <td><div class="row-actions">${actionButton("detail", task.id, "日志")}${["failed", "manual_required"].includes(task.status) && task.account_status !== "account_deleted" ? actionButton("retry-task", task.id, "重试") : ""}</div></td>
   </tr>`).join("");
+}
+
+function taskGroupNames(task) {
+  const names = (task.groups || []).map((group) => group.name).filter(Boolean);
+  return names.join("、") || "未分组";
 }
 
 function actionButton(action, id, label) {
@@ -1650,7 +1655,7 @@ async function completeReauth() {
 
 function renderTaskDetail(task) {
   $("#task-title").textContent = `任务 ${task.id.slice(0, 8)}`;
-  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>阶段</strong>${escapeHtml(stageLabel(task.stage))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
+  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>分组</strong>${escapeHtml(taskGroupNames(task))}</span><span><strong>阶段</strong>${escapeHtml(stageLabel(task.stage))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
   const logs = $("#task-logs");
   const stickToBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 32;
   releaseTaskEvidencePreviews(logs);
