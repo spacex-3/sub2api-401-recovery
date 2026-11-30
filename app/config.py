@@ -83,6 +83,13 @@ DASHBOARD_SETTING_GROUPS: tuple[dict[str, Any], ...] = (
         ),
     },
     {
+        "key": "notifications",
+        "label": "通知",
+        "fields": (
+            {"key": "bark_url", "label": "Bark 推送 URL", "type": "secret"},
+        ),
+    },
+    {
         "key": "proxy",
         "label": "服务网络代理",
         "fields": (
@@ -213,6 +220,7 @@ class Settings(BaseSettings):
     mail_poll_seconds: int = 5
     mail_account_disabled_lookback_days: int = 30
     outlook_webmail_enabled: bool = True
+    bark_url: str = ""
 
     def validate_runtime(self, *, require_sub2api: bool = True) -> None:
         if not self.encryption_key.strip():
@@ -295,6 +303,10 @@ def coerce_dashboard_setting(key: str, value: Any) -> Any:
         parsed = urlparse(normalized)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("sub2api_base_url must be an http(s) URL")
+    if key == "bark_url" and normalized:
+        parsed = urlparse(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.path.strip("/"):
+            raise ValueError("bark_url must be a complete http(s) Bark push URL")
     return normalized
 
 

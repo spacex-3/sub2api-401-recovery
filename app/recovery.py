@@ -21,6 +21,7 @@ from .mailbox import (
     render_mailbox_evidence_screenshot,
 )
 from .note_credentials import NoteCredentials, parse_account_notes
+from .notifications import BarkNotificationError, BarkNotifier
 from .oauth import OAuthError, OpenAIOAuthClient, TokenSet, build_authorization_url, generate_pkce
 from .redaction import safe_error
 from .sub2api import AccountTestResult, Sub2APIClient, Sub2APIError
@@ -62,6 +63,7 @@ class RecoveryCoordinator:
         self.sub2api = runtime.sub2api
         self.oauth = runtime.oauth
         self.settings = runtime.settings
+        self.notifier = BarkNotifier(runtime.settings)
         self.browser = PlaywrightOAuthRunner(runtime.settings)
         self.automatic_browser = AutomaticOAuthRunner(runtime.settings)
         self.mailbox_verifier = ImapAccountDisabledReader(runtime.settings)
@@ -582,12 +584,18 @@ class RecoveryCoordinator:
                 "policy_groups_scanned": len(due_group_ids),
             }
             self.db.record_event("scan_completed", "Sub2API account scan completed", result)
+            if source == "worker":
+                self._notify_scan_result(result, due_groups=due_groups)
             return result
         except Sub2APIError as exc:
             self.db.record_event("scan_failed", "Sub2API account scan failed", {"reason": safe_error(exc)})
+            if source == "worker":
+                self._notify_scan_failure(safe_error(exc))
             raise
         except Exception as exc:
             self.db.record_event("scan_failed", "Sub2API account scan failed", {"reason": safe_error(exc)})
+            if source == "worker":
+                self._notify_scan_failure(safe_error(exc))
             raise
         finally:
             self._scan_lock.release()
@@ -1047,6 +1055,111 @@ class RecoveryCoordinator:
                 )
         finally:
             self.db.release_account_lock(account_id, lock_token)
+            self._notify_recovery_outcome(task_id)
+
+    def _notify_scan_result(
+        self,
+        result: dict[str, int],
+        *,
+        due_groups: list[dict[str, Any]],
+    ) -> None:
+        group_names = "、".join(
+            str(group.get("name") or group.get("group_id")) for group in due_groups
+        ) or "本轮无到期分组"
+        self._send_bark(
+            "Sub2API 定期监控完成",
+            "\n".join(
+                (
+                    f"账号总数：{result.get('found', 0)}",
+                    f"监控分组：{group_names}",
+                    f"OAuth 异常：{result.get('auth_failures', 0)}",
+                    f"加入恢复：{result.get('queued', 0)}",
+                    f"已删除账号：{result.get('removed', 0)}",
+                )
+            ),
+            event_type="scan_completed",
+        )
+
+    def _notify_scan_failure(self, reason: str) -> None:
+        self._send_bark(
+            "Sub2API 定期监控失败",
+            f"扫描账号状态失败。\n原因：{reason}",
+            event_type="scan_failed",
+        )
+
+    def _notify_recovery_outcome(self, task_id: str) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task.get("status") not in {"succeeded", "failed", "manual_required"}:
+            return
+        status = str(task["status"])
+        titles = {
+            "succeeded": "Sub2API 账号恢复成功",
+            "failed": "Sub2API 账号恢复失败",
+            "manual_required": "Sub2API 账号需要人工处理",
+        }
+        result_labels = {
+            "succeeded": "恢复成功",
+            "failed": "恢复失败",
+            "manual_required": "需要人工处理",
+        }
+        groups = "、".join(
+            str(group.get("name") or group.get("group_id"))
+            for group in task.get("groups") or []
+        ) or "未分组"
+        account = str(
+            task.get("email")
+            or task.get("username")
+            or f"ID {task['sub2api_account_id']}"
+        )
+        lines = [
+            f"账号：{account}",
+            f"账号 ID：{task['sub2api_account_id']}",
+            f"分组：{groups}",
+            f"结果：{result_labels[status]}",
+            f"任务：{task_id[:8]}",
+        ]
+        if task.get("error_reason"):
+            lines.append(f"原因：{safe_error(task['error_reason'])}")
+        self._send_bark(
+            titles[status],
+            "\n".join(lines),
+            event_type=f"recovery_{status}",
+            detail={"task_id": task_id, "account_id": int(task["sub2api_account_id"])},
+        )
+
+    def _send_bark(
+        self,
+        title: str,
+        body: str,
+        *,
+        event_type: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if not self.settings.bark_url.strip():
+            return
+        event_detail = dict(detail or {})
+        event_detail["notification_type"] = event_type
+        try:
+            if self.notifier.send(title, body):
+                self.db.record_event(
+                    "bark_notification_sent",
+                    "Bark notification sent",
+                    event_detail,
+                )
+        except BarkNotificationError as exc:
+            event_detail["reason"] = safe_error(exc)
+            self.db.record_event(
+                "bark_notification_failed",
+                "Bark notification failed",
+                event_detail,
+            )
+        except Exception as exc:
+            event_detail["reason"] = f"notification delivery failed ({type(exc).__name__})"
+            self.db.record_event(
+                "bark_notification_failed",
+                "Bark notification failed",
+                event_detail,
+            )
 
     def _execute_locked(self, task_id: str, account_id: int, task: dict[str, Any]) -> None:
         mapping = self.db.get_mapping(account_id)

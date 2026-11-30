@@ -293,6 +293,7 @@ def test_dashboard_settings_are_encrypted_and_reloadable(settings):
                     "sub2api_admin_key": "replacement-key",
                     "scan_interval_seconds": 30,
                     "outlook_security_email": "recovery@163.com",
+                    "bark_url": "https://api.day.app/private-device-key",
                 }
             },
         )
@@ -301,7 +302,10 @@ def test_dashboard_settings_are_encrypted_and_reloadable(settings):
         assert settings.sub2api_admin_key == "replacement-key"
         assert settings.scan_interval_seconds == 30
         assert settings.outlook_security_email == "recovery@163.com"
+        assert settings.bark_url == "https://api.day.app/private-device-key"
         assert b"replacement-key" not in open(settings.database_path, "rb").read()
+        assert b"private-device-key" not in open(settings.database_path, "rb").read()
+        assert "private-device-key" not in updated.text
 
         reset = client.delete("/api/v1/settings", headers=headers)
         assert reset.status_code == 200

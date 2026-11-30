@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.classifier import Classification, FailureClass
 from app.oauth import TokenSet
 from app.oauth import OAuthError
@@ -162,6 +164,15 @@ class FakeOAuth:
 class ReauthOAuth:
     def refresh_token(self, refresh_token, previous=None):
         raise OAuthError("invalid_grant", error_code="invalid_grant", reauth_required=True)
+
+
+class CapturingNotifier:
+    def __init__(self):
+        self.messages = []
+
+    def send(self, title, body):
+        self.messages.append((title, body))
+        return True
 
 
 def test_confirmed_401_skips_both_refresh_paths_and_starts_oauth(database, settings):
@@ -978,7 +989,9 @@ def test_disabled_browser_automation_uses_manual_authorization(database, setting
 
 
 def test_recovery_refreshes_applies_and_restores_original_account(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot({"sub2api_account_id": 7, "email": "demo@example.com", "status": "auth_failed"})
+    database.replace_account_groups(7, [{"id": 15, "name": "team"}])
     database.save_credentials(
         7,
         {
@@ -993,6 +1006,8 @@ def test_recovery_refreshes_applies_and_restores_original_account(database, sett
     task = database.claim_next_task("test-worker")
     fake_sub2api = FakeSub2API()
     coordinator = RecoveryCoordinator(RecoveryRuntime(database, fake_sub2api, FakeOAuth(), settings))
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
     coordinator.execute_task(task)
 
     final_task = database.get_task(task_id)
@@ -1003,6 +1018,46 @@ def test_recovery_refreshes_applies_and_restores_original_account(database, sett
     assert "totp_secret" not in fake_sub2api.applied[0][1]
     assert fake_sub2api.recovered == [7]
     assert database.get_mapping(7)["status"] == "healthy"
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0][0] == "Sub2API 账号恢复成功"
+    assert "账号：demo@example.com" in notifier.messages[0][1]
+    assert "分组：team" in notifier.messages[0][1]
+
+
+def test_worker_scan_sends_bark_summary(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, ScanSub2API(), FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.scan(source="worker")
+
+    assert result["found"] == 1
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0][0] == "Sub2API 定期监控完成"
+    assert "账号总数：1" in notifier.messages[0][1]
+
+
+def test_worker_scan_failure_sends_bark_error(database, settings):
+    class FailingScanSub2API(FakeSub2API):
+        def list_accounts(self):
+            raise Sub2APIError("list_accounts", 503, "temporarily unavailable")
+
+    settings.bark_url = "https://api.day.app/device-key"
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, FailingScanSub2API(), FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    with pytest.raises(Sub2APIError):
+        coordinator.scan(source="worker")
+
+    assert len(notifier.messages) == 1
+    assert notifier.messages[0][0] == "Sub2API 定期监控失败"
+    assert "temporarily unavailable" in notifier.messages[0][1]
 
 
 def test_invalid_grant_creates_manual_authorization_session(database, settings):
