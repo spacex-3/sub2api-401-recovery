@@ -1071,7 +1071,7 @@ class RecoveryCoordinator:
         due_groups: list[dict[str, Any]],
         monitored_auth_failures: int,
     ) -> None:
-        if monitored_auth_failures <= 0:
+        if monitored_auth_failures <= 0 or result.get("queued", 0) <= 0:
             return
         group_names = "、".join(
             str(group.get("name") or group.get("group_id")) for group in due_groups

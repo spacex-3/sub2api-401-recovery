@@ -1066,6 +1066,33 @@ def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
     assert "OAuth 异常：1" in notifier.messages[0][1]
 
 
+def test_worker_scan_does_not_repeat_notification_for_existing_recovery_task(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 7, "email": "present@example.com", "status": "auth_failed"}
+    )
+    database.replace_account_groups(7, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(
+        15, auto_relogin_enabled=True, scan_interval_seconds=900
+    )
+    database.create_task(7, trigger="automatic-scan")
+    sub2api = AuthFailureScanSub2API(
+        "邮箱: present@example.com\nOpenAI密码: gpt-pass"
+    )
+    sub2api.accounts[0]["groups"] = [{"id": 15, "name": "team"}]
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.scan(source="worker")
+
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 0
+    assert notifier.messages == []
+
+
 def test_worker_scan_does_not_notify_for_unmonitored_group_failure(database, settings):
     settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot(

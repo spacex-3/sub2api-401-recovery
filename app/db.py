@@ -1341,6 +1341,48 @@ class Database:
             conn.commit()
             return len(rows)
 
+    def requeue_previous_worker_tasks(self, current_worker_id: str) -> int:
+        """Recover running tasks left behind before this worker process started."""
+
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT id, sub2api_account_id
+                FROM recovery_tasks
+                WHERE status='running' AND (worker_id IS NULL OR worker_id != ?)
+                """,
+                (current_worker_id,),
+            ).fetchall()
+            if not rows:
+                conn.commit()
+                return 0
+            task_ids = [str(row["id"]) for row in rows]
+            account_ids = [int(row["sub2api_account_id"]) for row in rows]
+            task_placeholders = ", ".join("?" for _ in task_ids)
+            account_placeholders = ", ".join("?" for _ in account_ids)
+            conn.execute(
+                f"""
+                UPDATE recovery_tasks SET status='queued', stage='recovered_after_restart',
+                    worker_id=NULL, started_at=NULL, finished_at=NULL, available_at=?,
+                    error_reason=?, updated_at=?
+                WHERE id IN ({task_placeholders})
+                """,
+                (
+                    now,
+                    "Previous worker stopped; task was requeued after restart",
+                    now,
+                    *task_ids,
+                ),
+            )
+            conn.execute(
+                f"DELETE FROM account_locks WHERE sub2api_account_id IN ({account_placeholders})",
+                account_ids,
+            )
+            conn.commit()
+            return len(rows)
+
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(

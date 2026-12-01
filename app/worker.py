@@ -26,9 +26,11 @@ class RecoveryWorker:
         self.material_sync_retry_at = 0.0
 
     def run_forever(self) -> None:
-        recovered = self.coordinator.db.requeue_stale_tasks(
+        recovered_previous = self.coordinator.db.requeue_previous_worker_tasks(self.worker_id)
+        recovered_stale = self.coordinator.db.requeue_stale_tasks(
             stale_after_seconds=self.settings.worker_stale_seconds
         )
+        recovered = recovered_previous + recovered_stale
         recovered_enrollments = self.coordinator.db.requeue_stale_account_enrollments(
             stale_after_seconds=self.settings.worker_stale_seconds
         )
@@ -36,7 +38,7 @@ class RecoveryWorker:
             self.coordinator.db.record_event(
                 "stale_tasks_requeued",
                 "Recovery tasks abandoned by a previous worker were requeued",
-                {"count": recovered},
+                {"count": recovered, "previous_worker_count": recovered_previous},
             )
         if recovered_enrollments:
             self.coordinator.db.record_event(

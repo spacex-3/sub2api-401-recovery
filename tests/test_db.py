@@ -140,6 +140,28 @@ def test_stale_running_tasks_are_requeued_after_restart(database):
     assert database.claim_next_task("new-worker")["id"] == task_id
 
 
+def test_tasks_from_previous_worker_are_requeued_immediately_and_unlocked(database):
+    database.upsert_account_snapshot({"sub2api_account_id": 14, "status": "auth_failed"})
+    database.upsert_account_snapshot({"sub2api_account_id": 15, "status": "auth_failed"})
+    old_task_id, _ = database.create_task(14, trigger="scan")
+    current_task_id, _ = database.create_task(15, trigger="scan")
+    assert database.claim_next_task("worker-old")["id"] == old_task_id
+    assert database.claim_next_task("worker-current")["id"] == current_task_id
+    old_lock = database.acquire_account_lock(14)
+    current_lock = database.acquire_account_lock(15)
+    assert old_lock and current_lock
+
+    assert database.requeue_previous_worker_tasks("worker-current") == 1
+
+    recovered = database.get_task(old_task_id)
+    current = database.get_task(current_task_id)
+    assert recovered["status"] == "queued"
+    assert recovered["stage"] == "recovered_after_restart"
+    assert current["status"] == "running"
+    assert database.acquire_account_lock(14)
+    assert database.acquire_account_lock(15) is None
+
+
 def test_dashboard_summary_separates_running_and_retry_wait_tasks(database):
     task_ids = []
     for account_id in (31, 32, 33):
