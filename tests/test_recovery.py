@@ -1047,6 +1047,13 @@ def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
     database.update_account_group_policy(
         15, auto_relogin_enabled=True, scan_interval_seconds=900
     )
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 8, "email": "free@example.com", "status": "active"}
+    )
+    database.replace_account_groups(8, [{"id": 6, "name": "free"}])
+    database.update_account_group_policy(
+        6, auto_relogin_enabled=True, scan_interval_seconds=900
+    )
     sub2api = AuthFailureScanSub2API(
         "邮箱: present@example.com\nOpenAI密码: gpt-pass"
     )
@@ -1062,7 +1069,8 @@ def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
     assert result["auth_failures"] == 1
     assert len(notifier.messages) == 1
     assert notifier.messages[0][0] == "Sub2API 监控发现异常"
-    assert "监控分组：team" in notifier.messages[0][1]
+    assert "异常分组：team（1）" in notifier.messages[0][1]
+    assert "free" not in notifier.messages[0][1]
     assert "OAuth 异常：1" in notifier.messages[0][1]
 
 
