@@ -387,8 +387,8 @@ class RecoveryCoordinator:
         try:
             self.db.record_event("scan_started", "Sub2API account scan started", {"source": source})
             accounts = self.sub2api.list_accounts()
-            found = queued = auth_failures = monitored_auth_failures = 0
-            auth_failures_by_group: dict[str, int] = {}
+            found = queued = auth_failures = 0
+            queued_auth_failures: list[dict[str, Any]] = []
             due_groups = self.db.due_relogin_groups()
             due_group_ids = {int(group["group_id"]) for group in due_groups}
             upstream_probe_candidates: list[
@@ -445,8 +445,6 @@ class RecoveryCoordinator:
                             mark_401=True,
                         )
                         continue
-                    monitored_auth_failures += 1
-                    self._count_auth_failure_groups(auth_failures_by_group, eligible_groups)
                     try:
                         previous_material = self._material_from_credentials(
                             local_credentials,
@@ -477,6 +475,13 @@ class RecoveryCoordinator:
                     )
                     queued += int(created)
                     if created:
+                        queued_auth_failures.append(
+                            self._auth_failure_notice(
+                                int(account_id),
+                                snapshot,
+                                eligible_groups,
+                            )
+                        )
                         self.db.append_log(
                             task_id,
                             level="INFO",
@@ -536,8 +541,6 @@ class RecoveryCoordinator:
                         )
                         if probe_is_auth:
                             auth_failures += 1
-                            monitored_auth_failures += 1
-                            self._count_auth_failure_groups(auth_failures_by_group, eligible_groups)
                             previous_material = self._material_from_credentials(
                                 local_credentials,
                                 str(current.get("email") or ""),
@@ -560,6 +563,13 @@ class RecoveryCoordinator:
                             )
                             queued += int(created)
                             if created:
+                                queued_auth_failures.append(
+                                    self._auth_failure_notice(
+                                        int(account_id),
+                                        snapshot,
+                                        eligible_groups,
+                                    )
+                                )
                                 self.db.append_log(
                                     task_id,
                                     level="INFO",
@@ -580,10 +590,11 @@ class RecoveryCoordinator:
             for account_id, raw, current, eligible_groups in upstream_probe_candidates[: max(1, self.settings.upstream_probe_max_per_scan)]:
                 probe_auth, probe_queued = self._run_upstream_probe(account_id, raw, current)
                 auth_failures += int(probe_auth)
-                monitored_auth_failures += int(probe_auth)
-                if probe_auth:
-                    self._count_auth_failure_groups(auth_failures_by_group, eligible_groups)
                 queued += int(probe_queued)
+                if probe_queued:
+                    queued_auth_failures.append(
+                        self._auth_failure_notice(account_id, current, eligible_groups)
+                    )
             removed = self.db.mark_accounts_missing(remote_account_ids)
             self.db.mark_relogin_groups_scanned(due_group_ids)
             result = {
@@ -597,8 +608,7 @@ class RecoveryCoordinator:
             if source == "worker":
                 self._notify_scan_result(
                     result,
-                    monitored_auth_failures=monitored_auth_failures,
-                    auth_failures_by_group=auth_failures_by_group,
+                    queued_auth_failures=queued_auth_failures,
                 )
             return result
         except Sub2APIError as exc:
@@ -1075,39 +1085,57 @@ class RecoveryCoordinator:
         self,
         result: dict[str, int],
         *,
-        monitored_auth_failures: int,
-        auth_failures_by_group: dict[str, int],
+        queued_auth_failures: list[dict[str, Any]],
     ) -> None:
-        if monitored_auth_failures <= 0 or result.get("queued", 0) <= 0:
+        if not queued_auth_failures:
             return
+        auth_failures_by_group: dict[str, int] = {}
+        for failure in queued_auth_failures:
+            for group_name in failure["groups"]:
+                auth_failures_by_group[group_name] = auth_failures_by_group.get(group_name, 0) + 1
         affected_groups = "、".join(
             f"{name}（{count}）" for name, count in sorted(auth_failures_by_group.items())
-        ) or f"未分组（{monitored_auth_failures}）"
+        )
+        account_lines = [
+            "{}：{}（ID {}）".format(
+                "、".join(failure["groups"]),
+                failure["email"],
+                failure["account_id"],
+            )
+            for failure in queued_auth_failures[:20]
+        ]
+        if len(queued_auth_failures) > 20:
+            account_lines.append(f"另有 {len(queued_auth_failures) - 20} 个异常账号")
         self._send_bark(
             "Sub2API 监控发现异常",
             "\n".join(
-                (
+                [
                     f"账号总数：{result.get('found', 0)}",
                     f"异常分组：{affected_groups}",
-                    f"OAuth 异常：{monitored_auth_failures}",
+                    f"OAuth 异常：{len(queued_auth_failures)}",
                     f"加入恢复：{result.get('queued', 0)}",
-                    f"已删除账号：{result.get('removed', 0)}",
-                )
+                    "异常账号：",
+                    *account_lines,
+                ]
             ),
             event_type="scan_auth_failure",
         )
 
     @staticmethod
-    def _count_auth_failure_groups(
-        counts: dict[str, int],
+    def _auth_failure_notice(
+        account_id: int,
+        account: dict[str, Any],
         eligible_groups: list[dict[str, Any]],
-    ) -> None:
-        if not eligible_groups:
-            counts["未分组"] = counts.get("未分组", 0) + 1
-            return
-        for group in eligible_groups:
-            name = str(group.get("name") or group.get("group_id") or "未分组")
-            counts[name] = counts.get(name, 0) + 1
+    ) -> dict[str, Any]:
+        groups = [
+            str(group.get("name") or group.get("group_id") or "未分组")
+            for group in eligible_groups
+        ] or ["未分组"]
+        return {
+            "account_id": account_id,
+            "email": str(account.get("email") or account.get("username") or f"ID {account_id}"),
+            "groups": groups,
+        }
 
     def _notify_scan_failure(self, reason: str) -> None:
         self._send_bark(
@@ -1149,6 +1177,9 @@ class RecoveryCoordinator:
         ]
         if task.get("error_reason"):
             lines.append(f"原因：{safe_error(task['error_reason'])}")
+        if status == "succeeded":
+            credentials = self.db.load_credentials(int(task["sub2api_account_id"]))
+            lines.append(f"套餐：{str(credentials.get('plan_type') or '未知')}")
         self._send_bark(
             titles[status],
             "\n".join(lines),

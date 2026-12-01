@@ -158,6 +158,7 @@ class FakeOAuth:
             client_id="client",
             email="demo@example.com",
             chatgpt_account_id="acct-1",
+            plan_type="free",
         )
 
 
@@ -1022,6 +1023,7 @@ def test_recovery_refreshes_applies_and_restores_original_account(database, sett
     assert notifier.messages[0][0] == "Sub2API 账号恢复成功"
     assert "账号：demo@example.com" in notifier.messages[0][1]
     assert "分组：team" in notifier.messages[0][1]
+    assert "套餐：free" in notifier.messages[0][1]
 
 
 def test_worker_scan_does_not_notify_when_all_accounts_are_normal(database, settings):
@@ -1072,6 +1074,7 @@ def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
     assert "异常分组：team（1）" in notifier.messages[0][1]
     assert "free" not in notifier.messages[0][1]
     assert "OAuth 异常：1" in notifier.messages[0][1]
+    assert "team：present@example.com（ID 7）" in notifier.messages[0][1]
 
 
 def test_worker_scan_does_not_repeat_notification_for_existing_recovery_task(database, settings):
