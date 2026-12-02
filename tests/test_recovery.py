@@ -1109,7 +1109,10 @@ def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(da
     )
     sub2api = UsageCheckSub2API(
         {
-            "usage": {},
+            "usage": {
+                "711": {"source": "active"},
+                "712": {"source": "active"},
+            },
             "errors": {
                 "711": {"status": 401, "message": "token_revoked"},
                 "712": "API returned 403: permission denied",
@@ -1135,6 +1138,64 @@ def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(da
     assert notifier.messages[0][0] == "Sub2API 凭证检查发现异常"
     assert "free：expired@example.com（ID 711）" in notifier.messages[0][1]
     assert "free：forbidden@example.com（ID 712）" in notifier.messages[0][1]
+    assert "OAuth 401：1" in notifier.messages[0][1]
+
+
+def test_scheduled_usage_check_inspects_passive_refresh_failure_for_real_401(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {
+            "sub2api_account_id": 714,
+            "email": "disabled@example.com",
+            "status": "account_disabled",
+        }
+    )
+    database.replace_account_groups(714, [{"id": 65, "name": "0刀team"}])
+    database.update_account_group_policy(
+        65,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {
+                "714": {
+                    "source": "passive",
+                    "error_code": "quota_refresh_failed",
+                    "error": "Unable to refresh quota; displayed values may be stale",
+                }
+            },
+            "errors": {},
+        }
+    )
+    sub2api.inspect_account = lambda account_id: AccountTestResult(
+        False,
+        401,
+        "Token revoked (401): Encountered invalidated oauth token",
+        Classification(
+            FailureClass.AUTH_FAILURE,
+            "Token revoked (401): Encountered invalidated oauth token",
+            True,
+        ),
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["healthy"] == 0
+    assert result["errors"] == 1
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 0
+    assert database.list_tasks(limit=10) == []
+    assert database.get_mapping(714)["status"] == "account_disabled"
+    assert notifier.messages[0][0] == "Sub2API 凭证检查发现异常"
+    assert "0刀team：disabled@example.com（ID 714）" in notifier.messages[0][1]
     assert "OAuth 401：1" in notifier.messages[0][1]
 
 

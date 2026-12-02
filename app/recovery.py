@@ -686,7 +686,31 @@ class RecoveryCoordinator:
                 errors = response.get("errors") or {}
                 for account in batch:
                     account_id = int(account["sub2api_account_id"])
-                    if _mapping_has_key(usage, account_id):
+                    classification: Classification | None = None
+                    if _mapping_has_key(errors, account_id):
+                        raw_error = _mapping_value(errors, account_id)
+                        reason = _usage_error_message(raw_error)
+                        classification = classify_failure(message=reason)
+                    elif _mapping_has_key(usage, account_id):
+                        usage_entry = _mapping_value(usage, account_id)
+                        refresh_error = _usage_refresh_error(usage_entry)
+                        if refresh_error:
+                            probe = self.sub2api.inspect_account(account_id)
+                            if not probe.success:
+                                reason = probe.reason
+                                classification = probe.classification or classify_failure(
+                                    http_status=probe.status_code,
+                                    message=probe.reason,
+                                )
+                            else:
+                                reason = refresh_error
+                                classification = classify_failure(message=refresh_error)
+                        else:
+                            reason = ""
+                    else:
+                        reason = "Sub2API usage check returned no result for this account"
+                        classification = classify_failure(message=reason)
+                    if classification is None:
                         result["healthy"] += 1
                         if account.get("status") not in {"account_disabled", "account_replaced"}:
                             self.db.update_account_state(
@@ -697,12 +721,6 @@ class RecoveryCoordinator:
                                 mark_test=True,
                             )
                         continue
-                    if _mapping_has_key(errors, account_id):
-                        raw_error = _mapping_value(errors, account_id)
-                        reason = _usage_error_message(raw_error)
-                    else:
-                        reason = "Sub2API usage check returned no result for this account"
-                    classification = classify_failure(message=reason)
                     result["errors"] += 1
                     if classification.category == FailureClass.AUTH_FAILURE:
                         result["auth_failures"] += 1
@@ -2767,6 +2785,24 @@ def _usage_error_message(value: Any) -> str:
     else:
         message = str(value or "")
     return safe_error(message or "Sub2API usage check failed")
+
+
+def _usage_refresh_error(value: Any) -> str:
+    if not isinstance(value, dict):
+        return "Sub2API usage refresh returned an invalid account result"
+    error_parts = [
+        str(value.get(key) or "").strip()
+        for key in ("error_code", "error", "message", "reason", "detail")
+        if value.get(key)
+    ]
+    source = str(value.get("source") or "").strip().lower()
+    if error_parts:
+        return safe_error(" ".join(error_parts))
+    if source and source != "active":
+        return safe_error(
+            f"Sub2API usage refresh returned {source} data instead of an active refresh"
+        )
+    return ""
 
 
 def _first(query: dict[str, list[str]], key: str) -> str:
