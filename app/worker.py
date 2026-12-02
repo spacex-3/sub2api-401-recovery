@@ -59,6 +59,14 @@ class RecoveryWorker:
                 # Wait the configured interval after a scan finishes. A large account
                 # inventory can take longer than the interval itself.
                 self.last_scan = time.monotonic()
+            try:
+                self.coordinator.check_due_group_credentials()
+            except Exception as exc:
+                self.coordinator.db.record_event(
+                    "worker_credential_check_error",
+                    "Scheduled account credential check failed",
+                    {"reason": safe_error(exc)},
+                )
             if self._material_sync_due(now):
                 try:
                     result = self.coordinator.sync_materials()

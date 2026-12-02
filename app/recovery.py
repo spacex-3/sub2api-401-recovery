@@ -624,6 +624,178 @@ class RecoveryCoordinator:
         finally:
             self._scan_lock.release()
 
+    def check_due_group_credentials(self, *, source: str = "worker") -> dict[str, Any]:
+        """Refresh Sub2API usage for accounts in groups whose credential check is due."""
+        due_groups = self.db.due_credential_check_groups()
+        if not due_groups:
+            return {"skipped": 1}
+        if not self._scan_lock.acquire(blocking=False):
+            return {"skipped": 1, "busy": 1}
+        try:
+            # Policies may have changed while another operation held the lock.
+            due_groups = self.db.due_credential_check_groups()
+            if not due_groups:
+                return {"skipped": 1}
+            group_ids = {int(group["group_id"]) for group in due_groups}
+            group_names = [str(group.get("name") or group["group_id"]) for group in due_groups]
+            accounts = self.db.accounts_for_groups(group_ids)
+            result: dict[str, Any] = {
+                "groups_checked": len(group_ids),
+                "group_names": group_names,
+                "accounts_total": len(accounts),
+                "accounts_checked": 0,
+                "healthy": 0,
+                "errors": 0,
+                "auth_failures": 0,
+                "queued": 0,
+                "request_failures": 0,
+            }
+            details: list[dict[str, Any]] = []
+            self.db.record_event(
+                "credential_check_started",
+                "Scheduled Sub2API account credential check started",
+                {
+                    "group_ids": sorted(group_ids),
+                    "groups": group_names,
+                    "accounts": len(accounts),
+                    "source": source,
+                },
+            )
+            for start in range(0, len(accounts), 100):
+                batch = accounts[start : start + 100]
+                account_ids = [int(account["sub2api_account_id"]) for account in batch]
+                result["accounts_checked"] += len(batch)
+                try:
+                    response = self.sub2api.query_account_usage_batch(account_ids, force=True)
+                except Sub2APIError as exc:
+                    result["request_failures"] += 1
+                    details.append(
+                        {
+                            "groups": group_names,
+                            "email": "检查接口",
+                            "account_id": "-",
+                            "classification": "REQUEST_ERROR",
+                            "reason": safe_error(exc),
+                        }
+                    )
+                    # A batch-level failure usually affects authentication or the whole
+                    # Sub2API service. Repeating the remaining batches adds load without
+                    # producing account-level evidence.
+                    break
+                usage = response.get("usage") or {}
+                errors = response.get("errors") or {}
+                for account in batch:
+                    account_id = int(account["sub2api_account_id"])
+                    if _mapping_has_key(usage, account_id):
+                        result["healthy"] += 1
+                        if account.get("status") not in {"account_disabled", "account_replaced"}:
+                            self.db.update_account_state(
+                                account_id,
+                                status="healthy",
+                                failure_class=None,
+                                failure_reason=None,
+                                mark_test=True,
+                            )
+                        continue
+                    if _mapping_has_key(errors, account_id):
+                        raw_error = _mapping_value(errors, account_id)
+                        reason = _usage_error_message(raw_error)
+                    else:
+                        reason = "Sub2API usage check returned no result for this account"
+                    classification = classify_failure(message=reason)
+                    result["errors"] += 1
+                    if classification.category == FailureClass.AUTH_FAILURE:
+                        result["auth_failures"] += 1
+                    detail = {
+                        "groups": [
+                            str(group.get("name") or group.get("group_id"))
+                            for group in account.get("groups") or []
+                        ] or ["未分组"],
+                        "email": str(
+                            account.get("email")
+                            or account.get("username")
+                            or f"ID {account_id}"
+                        ),
+                        "account_id": account_id,
+                        "classification": classification.category.value,
+                        "reason": classification.reason,
+                    }
+                    details.append(detail)
+                    if classification.category != FailureClass.AUTH_FAILURE:
+                        if account.get("status") not in {"account_disabled", "account_replaced"}:
+                            self.db.update_account_state(
+                                account_id,
+                                status=(
+                                    "account_error"
+                                    if classification.category == FailureClass.ACCOUNT_ERROR
+                                    else (
+                                        "rate_limited"
+                                        if classification.category == FailureClass.RATE_LIMIT
+                                        else "observed"
+                                    )
+                                ),
+                                failure_class=classification.category.value,
+                                failure_reason=classification.reason,
+                                mark_test=True,
+                            )
+                        continue
+                    if account.get("status") in {"account_disabled", "account_replaced"}:
+                        continue
+                    local_credentials = self.db.load_credentials(account_id)
+                    previous_material = self._material_from_credentials(
+                        local_credentials, str(account.get("email") or "")
+                    )
+                    try:
+                        material = self._sync_note_material(account_id, {})
+                    except Sub2APIError as exc:
+                        self.db.record_event(
+                            "account_notes_sync_failed",
+                            "Could not read account note credentials after a usage check failure",
+                            {"account_id": account_id, "reason": safe_error(exc)},
+                        )
+                        material = previous_material
+                    if (
+                        self.settings.automation_require_complete_notes
+                        and not material.ready_for_automation
+                    ):
+                        self._block_automation(
+                            account_id,
+                            classification,
+                            _automation_block_reason(material),
+                        )
+                        continue
+                    if self._suppress_unchanged_blocked_retry(
+                        account, previous_material, material
+                    ):
+                        continue
+                    task_id, created = self.enqueue_recovery(
+                        account_id,
+                        trigger="automatic-usage-check",
+                        classification=classification,
+                        force=True,
+                    )
+                    result["queued"] += int(created)
+                    if created:
+                        self.db.append_log(
+                            task_id,
+                            level="INFO",
+                            stage="usage_check",
+                            message="Usage refresh detected an OAuth authentication failure",
+                            detail={"classification": classification.category.value},
+                        )
+            result["details"] = details
+            self.db.mark_credential_check_groups_checked(group_ids)
+            self.db.record_event(
+                "credential_check_completed",
+                "Scheduled Sub2API account credential check completed",
+                result,
+            )
+            if source == "worker":
+                self._notify_credential_check_result(result)
+            return result
+        finally:
+            self._scan_lock.release()
+
     def sync_materials(self, *, source: str = "worker-daily") -> dict[str, int]:
         """Read every remote account note and refresh local automation-material status."""
         if not self._scan_lock.acquire(blocking=False):
@@ -1142,6 +1314,45 @@ class RecoveryCoordinator:
             "Sub2API 定期监控失败",
             f"扫描账号状态失败。\n原因：{reason}",
             event_type="scan_failed",
+        )
+
+    def _notify_credential_check_result(self, result: dict[str, Any]) -> None:
+        account_errors = int(result.get("errors", 0))
+        request_failures = int(result.get("request_failures", 0))
+        abnormal = account_errors > 0 or request_failures > 0
+        details = result.get("details") or []
+        lines = [
+            f"检查分组：{'、'.join(result.get('group_names') or []) or '无'}",
+            f"目标账号：{result.get('accounts_total', 0)}",
+            f"已提交检查：{result.get('accounts_checked', 0)}",
+            f"正常：{result.get('healthy', 0)}",
+            f"账号错误：{account_errors}",
+            f"检查接口错误：{request_failures}",
+            f"OAuth 401：{result.get('auth_failures', 0)}",
+            f"加入恢复：{result.get('queued', 0)}",
+        ]
+        if details:
+            lines.append("异常详情：")
+            for detail in details[:20]:
+                groups = "、".join(detail.get("groups") or []) or "未分组"
+                lines.append(
+                    f"{groups}：{detail.get('email')}（ID {detail.get('account_id')}）"
+                    f" - {safe_error(detail.get('reason'))}"
+                )
+            if len(details) > 20:
+                lines.append(f"另有 {len(details) - 20} 条异常未显示")
+        self._send_bark(
+            "Sub2API 凭证检查发现异常" if abnormal else "Sub2API 凭证检查正常",
+            "\n".join(lines),
+            event_type=(
+                "credential_check_abnormal" if abnormal else "credential_check_normal"
+            ),
+            detail={
+                "groups_checked": int(result.get("groups_checked", 0)),
+                "accounts_checked": int(result.get("accounts_checked", 0)),
+                "errors": account_errors,
+                "request_failures": request_failures,
+            },
         )
 
     def _notify_recovery_outcome(self, task_id: str) -> None:
@@ -2525,6 +2736,37 @@ def _sub2api_credentials(credentials: dict[str, Any]) -> dict[str, Any]:
 def _automation_block_reason(material: NoteCredentials) -> str:
     missing = ", ".join(material.missing_required_fields)
     return f"Automatic authorization requires: {missing}" if missing else "Automatic authorization material is unavailable"
+
+
+def _mapping_has_key(mapping: dict[Any, Any], account_id: int) -> bool:
+    return str(account_id) in mapping or account_id in mapping
+
+
+def _mapping_value(mapping: dict[Any, Any], account_id: int) -> Any:
+    if str(account_id) in mapping:
+        return mapping[str(account_id)]
+    return mapping.get(account_id)
+
+
+def _usage_error_message(value: Any) -> str:
+    """Extract a classifiable, redacted reason from varying Sub2API error shapes."""
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for key in ("http_status", "status_code", "status", "code"):
+            if value.get(key) not in (None, ""):
+                parts.append(str(value[key]))
+        for key in ("message", "error", "reason", "detail"):
+            nested = value.get(key)
+            if nested not in (None, ""):
+                parts.append(_usage_error_message(nested))
+        if not parts:
+            parts.extend(_usage_error_message(item) for item in value.values())
+        message = " ".join(part for part in parts if part)
+    elif isinstance(value, (list, tuple)):
+        message = " ".join(_usage_error_message(item) for item in value)
+    else:
+        message = str(value or "")
+    return safe_error(message or "Sub2API usage check failed")
 
 
 def _first(query: dict[str, list[str]], key: str) -> str:

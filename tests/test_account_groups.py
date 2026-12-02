@@ -45,8 +45,11 @@ def test_account_group_policy_is_disabled_by_default_and_exposed_on_accounts(dat
     assert group["name"] == "需要重登"
     assert group["account_count"] == 1
     assert group["auto_relogin_enabled"] == 0
+    assert group["credential_check_enabled"] == 0
+    assert group["credential_check_interval_seconds"] == 86400
     assert database.account_groups_for(41)[0]["group_id"] == 9
     assert database.due_relogin_groups() == []
+    assert database.due_credential_check_groups() == []
 
 
 def test_enabled_account_group_policy_is_due_then_records_scan(database):
@@ -61,6 +64,27 @@ def test_enabled_account_group_policy_is_due_then_records_scan(database):
 
     database.mark_relogin_groups_scanned({10})
     assert database.due_relogin_groups() == []
+
+
+def test_enabled_credential_check_policy_is_due_then_records_check(database):
+    database.upsert_account_snapshot({"sub2api_account_id": 142, "email": "check@example.com"})
+    database.replace_account_groups(142, [{"id": 110, "name": "凭证检查"}])
+
+    updated = database.update_account_group_policy(
+        110,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+
+    assert updated["credential_check_enabled"] == 1
+    assert updated["credential_check_interval_seconds"] == 3600
+    assert [group["group_id"] for group in database.due_credential_check_groups()] == [110]
+    assert database.accounts_for_groups({110})[0]["sub2api_account_id"] == 142
+
+    database.mark_credential_check_groups_checked({110})
+    assert database.due_credential_check_groups() == []
 
 
 def test_account_group_policy_api_updates_only_known_group(settings):
@@ -80,8 +104,33 @@ def test_account_group_policy_api_updates_only_known_group(settings):
         assert updated.status_code == 200
         assert updated.json()["auto_relogin_enabled"] == 1
         assert updated.json()["scan_interval_seconds"] == 900
+        assert updated.json()["credential_check_enabled"] == 0
         groups = client.get("/api/v1/account-groups", headers=headers)
         assert groups.json()["items"][0]["name"] == "API 分组"
+
+
+def test_account_group_policy_api_updates_credential_check_fields(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        database = client.app.state.runtime.db
+        database.upsert_account_snapshot({"sub2api_account_id": 143, "email": "api-check@example.com"})
+        database.replace_account_groups(143, [{"id": 111, "name": "API 凭证检查"}])
+
+        updated = client.put(
+            "/api/v1/account-groups/111/policy",
+            headers=headers,
+            json={
+                "auto_relogin_enabled": False,
+                "scan_interval_seconds": 86400,
+                "credential_check_enabled": True,
+                "credential_check_interval_seconds": 21600,
+            },
+        )
+
+        assert updated.status_code == 200
+        assert updated.json()["credential_check_enabled"] == 1
+        assert updated.json()["credential_check_interval_seconds"] == 21600
 
 
 def test_group_policy_gates_automatic_relogin_queue(database, settings):

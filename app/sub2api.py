@@ -140,6 +140,36 @@ class Sub2APIClient:
             return []
         return [item for item in data if isinstance(item, dict)]
 
+    def query_account_usage_batch(
+        self, account_ids: list[int], *, force: bool = True
+    ) -> dict[str, dict[str, Any]]:
+        """Run Sub2API's usage refresh used by the account table's '次数' action."""
+        normalized_ids = list(dict.fromkeys(int(account_id) for account_id in account_ids))
+        if not normalized_ids:
+            return {"usage": {}, "errors": {}}
+        data = self._request(
+            "POST",
+            "/api/v1/admin/accounts/usage/batch",
+            operation="query_account_usage_batch",
+            json={"account_ids": normalized_ids, "force": bool(force)},
+            headers={"Content-Type": "application/json"},
+        )
+        if not isinstance(data, dict):
+            raise Sub2APIError(
+                "query_account_usage_batch",
+                200,
+                "Sub2API usage check returned an invalid response",
+                classification=classify_failure(
+                    message="Sub2API usage check returned an invalid response"
+                ),
+            )
+        usage = data.get("usage")
+        errors = data.get("errors")
+        return {
+            "usage": usage if isinstance(usage, dict) else {},
+            "errors": errors if isinstance(errors, dict) else {},
+        }
+
     def probe_account_with_model(self, account_id: int, model_id: str) -> "AccountTestResult":
         """Run Sub2API's SSE account probe with a model discovered at runtime.
 

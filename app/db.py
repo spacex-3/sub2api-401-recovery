@@ -90,6 +90,9 @@ class Database:
                         auto_relogin_enabled INTEGER NOT NULL DEFAULT 0,
                         scan_interval_seconds INTEGER NOT NULL DEFAULT 86400,
                         last_relogin_scan_at TEXT,
+                        credential_check_enabled INTEGER NOT NULL DEFAULT 0,
+                        credential_check_interval_seconds INTEGER NOT NULL DEFAULT 86400,
+                        last_credential_check_at TEXT,
                         updated_at TEXT NOT NULL
                     );
 
@@ -274,6 +277,23 @@ class Database:
                 if "last_upstream_probe_at" not in columns:
                     conn.execute(
                         "ALTER TABLE account_mapping ADD COLUMN last_upstream_probe_at TEXT"
+                    )
+                group_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(account_groups)")
+                }
+                if "credential_check_enabled" not in group_columns:
+                    conn.execute(
+                        "ALTER TABLE account_groups ADD COLUMN credential_check_enabled "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "credential_check_interval_seconds" not in group_columns:
+                    conn.execute(
+                        "ALTER TABLE account_groups ADD COLUMN credential_check_interval_seconds "
+                        "INTEGER NOT NULL DEFAULT 86400"
+                    )
+                if "last_credential_check_at" not in group_columns:
+                    conn.execute(
+                        "ALTER TABLE account_groups ADD COLUMN last_credential_check_at TEXT"
                     )
                 self._migrate_mailbox_pool(conn)
                 runtime_meta_columns = {
@@ -665,7 +685,8 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT g.group_id, g.name, g.auto_relogin_enabled, g.scan_interval_seconds,
-                       g.last_relogin_scan_at
+                       g.last_relogin_scan_at, g.credential_check_enabled,
+                       g.credential_check_interval_seconds, g.last_credential_check_at
                 FROM account_groups g
                 JOIN account_group_memberships m ON m.group_id=g.group_id
                 WHERE m.sub2api_account_id=?
@@ -676,20 +697,55 @@ class Database:
         return [dict(row) for row in rows]
 
     def update_account_group_policy(
-        self, group_id: int, *, auto_relogin_enabled: bool, scan_interval_seconds: int
+        self,
+        group_id: int,
+        *,
+        auto_relogin_enabled: bool,
+        scan_interval_seconds: int,
+        credential_check_enabled: bool | None = None,
+        credential_check_interval_seconds: int | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT credential_check_enabled, credential_check_interval_seconds "
+                "FROM account_groups WHERE group_id=?",
+                (group_id,),
+            ).fetchone()
+            if not existing:
+                raise KeyError("account group not found")
+            check_enabled = (
+                bool(existing["credential_check_enabled"])
+                if credential_check_enabled is None
+                else credential_check_enabled
+            )
+            check_interval = (
+                int(existing["credential_check_interval_seconds"])
+                if credential_check_interval_seconds is None
+                else credential_check_interval_seconds
+            )
             cursor = conn.execute(
                 """
                 UPDATE account_groups
                 SET auto_relogin_enabled=?, scan_interval_seconds=?,
                     last_relogin_scan_at=CASE WHEN auto_relogin_enabled <> ? THEN NULL
                                               ELSE last_relogin_scan_at END,
+                    credential_check_enabled=?, credential_check_interval_seconds=?,
+                    last_credential_check_at=CASE WHEN credential_check_enabled <> ? THEN NULL
+                                                  ELSE last_credential_check_at END,
                     updated_at=?
                 WHERE group_id=?
                 """,
-                (int(auto_relogin_enabled), scan_interval_seconds, int(auto_relogin_enabled), now, group_id),
+                (
+                    int(auto_relogin_enabled),
+                    scan_interval_seconds,
+                    int(auto_relogin_enabled),
+                    int(check_enabled),
+                    check_interval,
+                    int(check_enabled),
+                    now,
+                    group_id,
+                ),
             )
             if cursor.rowcount != 1:
                 raise KeyError("account group not found")
@@ -724,6 +780,81 @@ class Database:
                 "UPDATE account_groups SET last_relogin_scan_at=?, updated_at=? WHERE group_id=?",
                 [(utc_now(), utc_now(), group_id) for group_id in group_ids],
             )
+
+    def due_credential_check_groups(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        now = now or datetime.now(timezone.utc)
+        due: list[dict[str, Any]] = []
+        for group in self.list_account_groups():
+            if not group.get("credential_check_enabled"):
+                continue
+            last = group.get("last_credential_check_at")
+            if not last:
+                due.append(group)
+                continue
+            try:
+                last_at = datetime.fromisoformat(str(last))
+                if last_at.tzinfo is None:
+                    last_at = last_at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                due.append(group)
+                continue
+            if (now - last_at).total_seconds() >= int(
+                group["credential_check_interval_seconds"]
+            ):
+                due.append(group)
+        return due
+
+    def mark_credential_check_groups_checked(self, group_ids: set[int]) -> None:
+        if not group_ids:
+            return
+        now = utc_now()
+        with self.connect() as conn:
+            conn.executemany(
+                "UPDATE account_groups SET last_credential_check_at=?, updated_at=? "
+                "WHERE group_id=?",
+                [(now, now, group_id) for group_id in group_ids],
+            )
+
+    def accounts_for_groups(self, group_ids: set[int]) -> list[dict[str, Any]]:
+        """Return current accounts once, with memberships limited to selected groups."""
+        if not group_ids:
+            return []
+        placeholders = ", ".join("?" for _ in group_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT a.sub2api_account_id, a.email, a.username, a.status,
+                       a.failure_class, a.failure_reason, a.materials_checked_at,
+                       g.group_id, g.name AS group_name
+                FROM account_mapping a
+                JOIN account_group_memberships m
+                  ON m.sub2api_account_id=a.sub2api_account_id
+                JOIN account_groups g ON g.group_id=m.group_id
+                WHERE a.remote_present=1 AND g.group_id IN ({placeholders})
+                ORDER BY a.sub2api_account_id, lower(g.name), g.group_id
+                """,
+                tuple(sorted(group_ids)),
+            ).fetchall()
+        accounts: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            account_id = int(row["sub2api_account_id"])
+            account = accounts.setdefault(
+                account_id,
+                {
+                    "sub2api_account_id": account_id,
+                    "email": row["email"],
+                    "username": row["username"],
+                    "status": row["status"],
+                    "failure_class": row["failure_class"],
+                    "failure_reason": row["failure_reason"],
+                    "materials_checked_at": row["materials_checked_at"],
+                    "groups": [],
+                },
+            )
+            account["groups"].append(
+                {"group_id": int(row["group_id"]), "name": str(row["group_name"])}
+            )
+        return list(accounts.values())
 
     def mark_accounts_missing(self, account_ids: set[int]) -> int:
         """Hide local mappings absent from a successful remote account scan."""

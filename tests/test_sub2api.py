@@ -73,6 +73,39 @@ def test_delete_account_uses_admin_delete_endpoint(settings):
     assert captured == {"method": "DELETE", "path": "/api/v1/admin/accounts/302"}
 
 
+def test_usage_batch_uses_force_refresh_endpoint(settings):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["json"] = __import__("json").loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "usage": {"7": {"source": "active"}},
+                    "errors": {"8": {"status": 401, "message": "token_revoked"}},
+                },
+            },
+        )
+
+    client = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        result = client.query_account_usage_batch([7, 8, 7], force=True)
+    finally:
+        client.close()
+
+    assert result["usage"]["7"]["source"] == "active"
+    assert result["errors"]["8"]["status"] == 401
+    assert captured == {
+        "method": "POST",
+        "path": "/api/v1/admin/accounts/usage/batch",
+        "json": {"account_ids": [7, 8], "force": True},
+    }
+
+
 def test_account_status_check_reads_401_from_account_detail(settings):
     captured = {}
 

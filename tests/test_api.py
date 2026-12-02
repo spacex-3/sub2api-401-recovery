@@ -58,6 +58,9 @@ def test_accounts_endpoint_includes_accounts_beyond_default_database_page(settin
                 "auto_relogin_enabled": 0,
                 "scan_interval_seconds": 86400,
                 "last_relogin_scan_at": None,
+                    "credential_check_enabled": 0,
+                    "credential_check_interval_seconds": 86400,
+                    "last_credential_check_at": None,
             }
         ]
 

@@ -72,6 +72,10 @@ class AccountEnrollmentBatchCreate(BaseModel):
 class AccountGroupPolicyUpdate(BaseModel):
     auto_relogin_enabled: bool
     scan_interval_seconds: int = Field(ge=300, le=2_592_000)
+    credential_check_enabled: bool | None = None
+    credential_check_interval_seconds: int | None = Field(
+        default=None, ge=300, le=2_592_000
+    )
 
 
 class MailboxPayload(BaseModel):
@@ -424,6 +428,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 group_id,
                 auto_relogin_enabled=payload.auto_relogin_enabled,
                 scan_interval_seconds=payload.scan_interval_seconds,
+                credential_check_enabled=payload.credential_check_enabled,
+                credential_check_interval_seconds=payload.credential_check_interval_seconds,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="分组不存在") from exc

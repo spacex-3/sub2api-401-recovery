@@ -176,6 +176,17 @@ class CapturingNotifier:
         return True
 
 
+class UsageCheckSub2API(FakeSub2API):
+    def __init__(self, response):
+        super().__init__()
+        self.response = response
+        self.usage_calls = []
+
+    def query_account_usage_batch(self, account_ids, *, force=True):
+        self.usage_calls.append((list(account_ids), force))
+        return self.response
+
+
 def test_confirmed_401_skips_both_refresh_paths_and_starts_oauth(database, settings):
     settings.playwright_enabled = True
 
@@ -1038,6 +1049,131 @@ def test_worker_scan_does_not_notify_when_all_accounts_are_normal(database, sett
 
     assert result["found"] == 1
     assert notifier.messages == []
+
+
+def test_scheduled_usage_check_deduplicates_accounts_and_notifies_when_normal(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 701, "email": "shared@example.com", "status": "active"}
+    )
+    database.replace_account_groups(
+        701,
+        [{"id": 61, "name": "free"}, {"id": 62, "name": "team"}],
+    )
+    for group_id in (61, 62):
+        database.update_account_group_policy(
+            group_id,
+            auto_relogin_enabled=False,
+            scan_interval_seconds=86400,
+            credential_check_enabled=True,
+            credential_check_interval_seconds=3600,
+        )
+    sub2api = UsageCheckSub2API(
+        {"usage": {"701": {"source": "active"}}, "errors": {}}
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["groups_checked"] == 2
+    assert result["accounts_total"] == 1
+    assert result["healthy"] == 1
+    assert sub2api.usage_calls == [([701], True)]
+    assert database.due_credential_check_groups() == []
+    assert notifier.messages[0][0] == "Sub2API 凭证检查正常"
+    assert "检查分组：free、team" in notifier.messages[0][1]
+    assert "正常：1" in notifier.messages[0][1]
+
+
+def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    for account_id, email in ((711, "expired@example.com"), (712, "forbidden@example.com")):
+        database.upsert_account_snapshot(
+            {"sub2api_account_id": account_id, "email": email, "status": "active"}
+        )
+        database.replace_account_groups(account_id, [{"id": 63, "name": "free"}])
+    database.save_credentials(
+        711,
+        {"email": "expired@example.com", "openai_password": "login-password"},
+    )
+    database.update_account_group_policy(
+        63,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {},
+            "errors": {
+                "711": {"status": 401, "message": "token_revoked"},
+                "712": "API returned 403: permission denied",
+            },
+        }
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["errors"] == 2
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 1
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == 1
+    assert tasks[0]["sub2api_account_id"] == 711
+    assert tasks[0]["trigger"] == "automatic-usage-check"
+    assert database.get_mapping(712)["failure_class"] == FailureClass.PERMISSION.value
+    assert notifier.messages[0][0] == "Sub2API 凭证检查发现异常"
+    assert "free：expired@example.com（ID 711）" in notifier.messages[0][1]
+    assert "free：forbidden@example.com（ID 712）" in notifier.messages[0][1]
+    assert "OAuth 401：1" in notifier.messages[0][1]
+
+
+def test_scheduled_usage_check_does_not_retry_unchanged_automation_block(database, settings):
+    database.upsert_account_snapshot(
+        {
+            "sub2api_account_id": 713,
+            "email": "blocked@example.com",
+            "status": "automation_blocked",
+        }
+    )
+    database.replace_account_groups(713, [{"id": 64, "name": "free"}])
+    database.save_credentials(
+        713,
+        {"email": "blocked@example.com", "openai_password": "wrong-password"},
+    )
+    database.update_account_group_policy(
+        64,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {},
+            "errors": {"713": {"status": 401, "message": "token_revoked"}},
+        }
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+
+    result = coordinator.check_due_group_credentials(source="test")
+
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 0
+    assert database.list_tasks(limit=10) == []
+    assert database.get_mapping(713)["status"] == "automation_blocked"
 
 
 def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
