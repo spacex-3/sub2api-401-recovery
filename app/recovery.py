@@ -649,6 +649,8 @@ class RecoveryCoordinator:
                 "auth_failures": 0,
                 "queued": 0,
                 "request_failures": 0,
+                "model_checks": 0,
+                "model_check_successes": 0,
             }
             details: list[dict[str, Any]] = []
             self.db.record_event(
@@ -703,8 +705,23 @@ class RecoveryCoordinator:
                                     message=probe.reason,
                                 )
                             else:
-                                reason = refresh_error
-                                classification = classify_failure(message=refresh_error)
+                                model_probe, model_id = self._confirm_usage_refresh_with_model(
+                                    account_id
+                                )
+                                if model_id:
+                                    result["model_checks"] += 1
+                                if model_probe.success:
+                                    result["model_check_successes"] += 1
+                                    reason = ""
+                                else:
+                                    reason = model_probe.reason or refresh_error
+                                    classification = (
+                                        model_probe.classification
+                                        or classify_failure(
+                                            http_status=model_probe.status_code,
+                                            message=reason,
+                                        )
+                                    )
                         else:
                             reason = ""
                     else:
@@ -813,6 +830,44 @@ class RecoveryCoordinator:
             return result
         finally:
             self._scan_lock.release()
+
+    def _confirm_usage_refresh_with_model(
+        self, account_id: int
+    ) -> tuple[AccountTestResult, str]:
+        """Use one real Sub2API account test when quota refresh failed ambiguously."""
+        self.db.mark_upstream_probe(account_id)
+        try:
+            models = self.sub2api.list_account_models(account_id)
+        except Sub2APIError as exc:
+            result = AccountTestResult(
+                False,
+                exc.status_code,
+                safe_error(exc),
+                exc.classification,
+            )
+            self.db.record_event(
+                "usage_model_confirmation_failed",
+                "Could not load a model for usage refresh confirmation",
+                {"account_id": account_id, "reason": safe_error(exc)},
+            )
+            return result, ""
+        model_id = _select_upstream_probe_model(models)
+        if not model_id:
+            reason = "No text model was available to confirm the failed usage refresh"
+            self.db.record_event(
+                "usage_model_confirmation_skipped",
+                reason,
+                {"account_id": account_id},
+            )
+            return AccountTestResult(
+                False,
+                None,
+                reason,
+                classify_failure(message=reason),
+            ), ""
+        result = self.sub2api.probe_account_with_model(account_id, model_id)
+        self._log_upstream_probe(account_id, model_id, result)
+        return result, model_id
 
     def sync_materials(self, *, source: str = "worker-daily") -> dict[str, int]:
         """Read every remote account note and refresh local automation-material status."""
@@ -1346,6 +1401,10 @@ class RecoveryCoordinator:
             f"正常：{result.get('healthy', 0)}",
             f"账号错误：{account_errors}",
             f"检查接口错误：{request_failures}",
+            "模型复核：{}（通过 {}）".format(
+                result.get("model_checks", 0),
+                result.get("model_check_successes", 0),
+            ),
             f"OAuth 401：{result.get('auth_failures', 0)}",
             f"加入恢复：{result.get('queued', 0)}",
         ]

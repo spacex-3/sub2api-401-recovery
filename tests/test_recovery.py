@@ -1199,6 +1199,96 @@ def test_scheduled_usage_check_inspects_passive_refresh_failure_for_real_401(dat
     assert "OAuth 401：1" in notifier.messages[0][1]
 
 
+def test_scheduled_usage_check_uses_model_to_clear_ambiguous_refresh_error(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 715, "email": "probe-ok@example.com", "status": "active"}
+    )
+    database.replace_account_groups(715, [{"id": 66, "name": "0刀team"}])
+    database.update_account_group_policy(
+        66,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {
+                "715": {
+                    "source": "passive",
+                    "error_code": "quota_refresh_failed",
+                }
+            },
+            "errors": {},
+        }
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["healthy"] == 1
+    assert result["errors"] == 0
+    assert result["model_checks"] == 1
+    assert result["model_check_successes"] == 1
+    assert database.get_mapping(715)["last_upstream_probe_at"]
+    assert notifier.messages[0][0] == "Sub2API 凭证检查正常"
+    assert "模型复核：1（通过 1）" in notifier.messages[0][1]
+
+
+def test_scheduled_usage_check_uses_model_to_confirm_hidden_401(database, settings):
+    settings.automation_require_complete_notes = False
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 716, "email": "probe-401@example.com", "status": "active"}
+    )
+    database.replace_account_groups(716, [{"id": 67, "name": "0刀team"}])
+    database.update_account_group_policy(
+        67,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {
+                "716": {
+                    "source": "passive",
+                    "error_code": "quota_refresh_failed",
+                }
+            },
+            "errors": {},
+        }
+    )
+    sub2api.probe_account_with_model = lambda account_id, model_id: AccountTestResult(
+        False,
+        401,
+        "API returned 401: token_revoked",
+        Classification(
+            FailureClass.AUTH_FAILURE,
+            "API returned 401: token_revoked",
+            True,
+        ),
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+
+    result = coordinator.check_due_group_credentials(source="test")
+
+    assert result["healthy"] == 0
+    assert result["errors"] == 1
+    assert result["model_checks"] == 1
+    assert result["model_check_successes"] == 0
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 1
+    assert database.list_tasks(limit=1)[0]["trigger"] == "automatic-usage-check"
+
+
 def test_scheduled_usage_check_does_not_retry_unchanged_automation_block(database, settings):
     database.upsert_account_snapshot(
         {
