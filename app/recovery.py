@@ -1393,6 +1393,8 @@ class RecoveryCoordinator:
         account_errors = int(result.get("errors", 0))
         request_failures = int(result.get("request_failures", 0))
         abnormal = account_errors > 0 or request_failures > 0
+        if not abnormal:
+            return
         details = result.get("details") or []
         lines = [
             f"检查分组：{'、'.join(result.get('group_names') or []) or '无'}",
@@ -1419,11 +1421,9 @@ class RecoveryCoordinator:
             if len(details) > 20:
                 lines.append(f"另有 {len(details) - 20} 条异常未显示")
         self._send_bark(
-            "Sub2API 凭证检查发现异常" if abnormal else "Sub2API 凭证检查正常",
+            "Sub2API 凭证检查发现异常",
             "\n".join(lines),
-            event_type=(
-                "credential_check_abnormal" if abnormal else "credential_check_normal"
-            ),
+            event_type="credential_check_abnormal",
             detail={
                 "groups_checked": int(result.get("groups_checked", 0)),
                 "accounts_checked": int(result.get("accounts_checked", 0)),

@@ -1051,7 +1051,7 @@ def test_worker_scan_does_not_notify_when_all_accounts_are_normal(database, sett
     assert notifier.messages == []
 
 
-def test_scheduled_usage_check_deduplicates_accounts_and_notifies_when_normal(database, settings):
+def test_scheduled_usage_check_deduplicates_accounts_without_normal_notification(database, settings):
     settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot(
         {"sub2api_account_id": 701, "email": "shared@example.com", "status": "active"}
@@ -1084,9 +1084,7 @@ def test_scheduled_usage_check_deduplicates_accounts_and_notifies_when_normal(da
     assert result["healthy"] == 1
     assert sub2api.usage_calls == [([701], True)]
     assert database.due_credential_check_groups() == []
-    assert notifier.messages[0][0] == "Sub2API 凭证检查正常"
-    assert "检查分组：free、team" in notifier.messages[0][1]
-    assert "正常：1" in notifier.messages[0][1]
+    assert notifier.messages == []
 
 
 def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(database, settings):
@@ -1199,7 +1197,7 @@ def test_scheduled_usage_check_inspects_passive_refresh_failure_for_real_401(dat
     assert "OAuth 401：1" in notifier.messages[0][1]
 
 
-def test_scheduled_usage_check_uses_model_to_clear_ambiguous_refresh_error(database, settings):
+def test_scheduled_usage_check_uses_model_to_clear_error_without_normal_notification(database, settings):
     settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot(
         {"sub2api_account_id": 715, "email": "probe-ok@example.com", "status": "active"}
@@ -1236,8 +1234,7 @@ def test_scheduled_usage_check_uses_model_to_clear_ambiguous_refresh_error(datab
     assert result["model_checks"] == 1
     assert result["model_check_successes"] == 1
     assert database.get_mapping(715)["last_upstream_probe_at"]
-    assert notifier.messages[0][0] == "Sub2API 凭证检查正常"
-    assert "模型复核：1（通过 1）" in notifier.messages[0][1]
+    assert notifier.messages == []
 
 
 def test_scheduled_usage_check_uses_model_to_confirm_hidden_401(database, settings):
