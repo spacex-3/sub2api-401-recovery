@@ -437,13 +437,14 @@ class RecoveryCoordinator:
                 if classification and classification.category == FailureClass.AUTH_FAILURE:
                     auth_failures += 1
                     if not automatic_relogin_due:
-                        self.db.update_account_state(
-                            int(account_id),
-                            status="auth_failed",
-                            failure_class=classification.category.value,
-                            failure_reason=classification.reason,
-                            mark_401=True,
-                        )
+                        if current.get("status") != "automation_blocked":
+                            self.db.update_account_state(
+                                int(account_id),
+                                status="auth_failed",
+                                failure_class=classification.category.value,
+                                failure_reason=classification.reason,
+                                mark_401=True,
+                            )
                         continue
                     try:
                         previous_material = self._material_from_credentials(
@@ -459,11 +460,26 @@ class RecoveryCoordinator:
                         )
                         material = self._material_from_credentials(local_credentials, current.get("email", ""))
                     if self.settings.automation_require_complete_notes and not material.ready_for_automation:
+                        block_reason = _automation_block_reason(material)
+                        notify_block = (
+                            current.get("status") != "automation_blocked"
+                            or current.get("failure_reason") != block_reason
+                        )
                         self._block_automation(
                             int(account_id),
                             classification,
-                            _automation_block_reason(material),
+                            block_reason,
                         )
+                        if notify_block:
+                            queued_auth_failures.append(
+                                self._auth_failure_notice(
+                                    int(account_id),
+                                    snapshot,
+                                    eligible_groups,
+                                    recovery_status="material_blocked",
+                                    recovery_reason=_missing_material_notice(material),
+                                )
+                            )
                         continue
                     if self._suppress_unchanged_blocked_retry(current, previous_material, material):
                         continue
@@ -547,11 +563,26 @@ class RecoveryCoordinator:
                             )
                             material = initial_material or self._sync_note_material(int(account_id), {})
                             if self.settings.automation_require_complete_notes and not material.ready_for_automation:
+                                block_reason = _automation_block_reason(material)
+                                notify_block = (
+                                    current.get("status") != "automation_blocked"
+                                    or current.get("failure_reason") != block_reason
+                                )
                                 self._block_automation(
                                     int(account_id),
                                     probe.classification,
-                                    _automation_block_reason(material),
+                                    block_reason,
                                 )
+                                if notify_block:
+                                    queued_auth_failures.append(
+                                        self._auth_failure_notice(
+                                            int(account_id),
+                                            snapshot,
+                                            eligible_groups,
+                                            recovery_status="material_blocked",
+                                            recovery_reason=_missing_material_notice(material),
+                                        )
+                                    )
                                 continue
                             if self._suppress_unchanged_blocked_retry(current, previous_material, material):
                                 continue
@@ -591,9 +622,30 @@ class RecoveryCoordinator:
                 probe_auth, probe_queued = self._run_upstream_probe(account_id, raw, current)
                 auth_failures += int(probe_auth)
                 queued += int(probe_queued)
-                if probe_queued:
+                updated = self.db.get_mapping(account_id) or {}
+                newly_material_blocked = (
+                    probe_auth
+                    and not probe_queued
+                    and current.get("status") != "automation_blocked"
+                    and updated.get("status") == "automation_blocked"
+                )
+                if probe_queued or newly_material_blocked:
                     queued_auth_failures.append(
-                        self._auth_failure_notice(account_id, current, eligible_groups)
+                        self._auth_failure_notice(
+                            account_id,
+                            current,
+                            eligible_groups,
+                            recovery_status=(
+                                "material_blocked" if newly_material_blocked else "queued"
+                            ),
+                            recovery_reason=(
+                                _recovery_block_notice(
+                                    str(updated.get("failure_reason") or "")
+                                )
+                                if newly_material_blocked
+                                else ""
+                            ),
+                        )
                     )
             removed = self.db.mark_accounts_missing(remote_account_ids)
             self.db.mark_relogin_groups_scanned(due_group_ids)
@@ -651,6 +703,7 @@ class RecoveryCoordinator:
                 "request_failures": 0,
                 "model_checks": 0,
                 "model_check_successes": 0,
+                "material_blocked": 0,
             }
             details: list[dict[str, Any]] = []
             self.db.record_event(
@@ -775,6 +828,8 @@ class RecoveryCoordinator:
                             )
                         continue
                     if account.get("status") in {"account_disabled", "account_replaced"}:
+                        detail["recovery_status"] = "terminal_account"
+                        detail["recovery_reason"] = "账号已确认停用或替换，不再自动恢复"
                         continue
                     local_credentials = self.db.load_credentials(account_id)
                     previous_material = self._material_from_credentials(
@@ -793,15 +848,23 @@ class RecoveryCoordinator:
                         self.settings.automation_require_complete_notes
                         and not material.ready_for_automation
                     ):
+                        block_reason = _automation_block_reason(material)
                         self._block_automation(
                             account_id,
                             classification,
-                            _automation_block_reason(material),
+                            block_reason,
                         )
+                        result["material_blocked"] += 1
+                        detail["recovery_status"] = "material_blocked"
+                        detail["recovery_reason"] = _missing_material_notice(material)
                         continue
                     if self._suppress_unchanged_blocked_retry(
                         account, previous_material, material
                     ):
+                        detail["recovery_status"] = "automation_blocked"
+                        detail["recovery_reason"] = _recovery_block_notice(
+                            str(account.get("failure_reason") or "自动恢复仍被阻止")
+                        )
                         continue
                     task_id, created = self.enqueue_recovery(
                         account_id,
@@ -810,6 +873,10 @@ class RecoveryCoordinator:
                         force=True,
                     )
                     result["queued"] += int(created)
+                    detail["recovery_status"] = "queued" if created else "already_queued"
+                    detail["recovery_reason"] = (
+                        "已加入恢复队列" if created else "已有恢复任务正在处理"
+                    )
                     if created:
                         self.db.append_log(
                             task_id,
@@ -1341,14 +1408,20 @@ class RecoveryCoordinator:
         affected_groups = "、".join(
             f"{name}（{count}）" for name, count in sorted(auth_failures_by_group.items())
         )
-        account_lines = [
-            "{}：{}（ID {}）".format(
+        material_blocked = sum(
+            failure.get("recovery_status") == "material_blocked"
+            for failure in queued_auth_failures
+        )
+        account_lines = []
+        for failure in queued_auth_failures[:20]:
+            line = "{}：{}（ID {}）".format(
                 "、".join(failure["groups"]),
                 failure["email"],
                 failure["account_id"],
             )
-            for failure in queued_auth_failures[:20]
-        ]
+            if failure.get("recovery_status") == "material_blocked":
+                line += f" - 未加入恢复：{failure.get('recovery_reason')}"
+            account_lines.append(line)
         if len(queued_auth_failures) > 20:
             account_lines.append(f"另有 {len(queued_auth_failures) - 20} 个异常账号")
         self._send_bark(
@@ -1359,6 +1432,7 @@ class RecoveryCoordinator:
                     f"异常分组：{affected_groups}",
                     f"OAuth 异常：{len(queued_auth_failures)}",
                     f"加入恢复：{result.get('queued', 0)}",
+                    f"缺材料阻止恢复：{material_blocked}",
                     "异常账号：",
                     *account_lines,
                 ]
@@ -1371,6 +1445,9 @@ class RecoveryCoordinator:
         account_id: int,
         account: dict[str, Any],
         eligible_groups: list[dict[str, Any]],
+        *,
+        recovery_status: str = "queued",
+        recovery_reason: str = "",
     ) -> dict[str, Any]:
         groups = [
             str(group.get("name") or group.get("group_id") or "未分组")
@@ -1380,6 +1457,8 @@ class RecoveryCoordinator:
             "account_id": account_id,
             "email": str(account.get("email") or account.get("username") or f"ID {account_id}"),
             "groups": groups,
+            "recovery_status": recovery_status,
+            "recovery_reason": recovery_reason,
         }
 
     def _notify_scan_failure(self, reason: str) -> None:
@@ -1409,6 +1488,7 @@ class RecoveryCoordinator:
             ),
             f"OAuth 401：{result.get('auth_failures', 0)}",
             f"加入恢复：{result.get('queued', 0)}",
+            f"缺材料阻止恢复：{result.get('material_blocked', 0)}",
         ]
         if details:
             lines.append("异常详情：")
@@ -1418,6 +1498,8 @@ class RecoveryCoordinator:
                     f"{groups}：{detail.get('email')}（ID {detail.get('account_id')}）"
                     f" - {safe_error(detail.get('reason'))}"
                 )
+                if detail.get("recovery_reason"):
+                    lines.append(f"恢复处理：{safe_error(detail.get('recovery_reason'))}")
             if len(details) > 20:
                 lines.append(f"另有 {len(details) - 20} 条异常未显示")
         self._send_bark(
@@ -2813,6 +2895,19 @@ def _sub2api_credentials(credentials: dict[str, Any]) -> dict[str, Any]:
 def _automation_block_reason(material: NoteCredentials) -> str:
     missing = ", ".join(material.missing_required_fields)
     return f"Automatic authorization requires: {missing}" if missing else "Automatic authorization material is unavailable"
+
+
+def _missing_material_notice(material: NoteCredentials) -> str:
+    missing = "、".join(material.missing_required_fields)
+    return f"缺少{missing}" if missing else "自动登录材料不完整"
+
+
+def _recovery_block_notice(reason: str) -> str:
+    prefix = "Automatic authorization requires:"
+    if reason.startswith(prefix):
+        missing = reason[len(prefix) :].strip().replace(", ", "、")
+        return f"缺少{missing}"
+    return reason or "自动恢复仍被阻止"
 
 
 def _mapping_has_key(mapping: dict[Any, Any], account_id: int) -> bool:

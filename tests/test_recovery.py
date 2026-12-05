@@ -1139,6 +1139,42 @@ def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(da
     assert "OAuth 401：1" in notifier.messages[0][1]
 
 
+def test_scheduled_usage_check_reports_missing_material_that_blocks_recovery(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 717, "email": "missing@example.com", "status": "active"}
+    )
+    database.replace_account_groups(717, [{"id": 68, "name": "team"}])
+    database.update_account_group_policy(
+        68,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+    sub2api = UsageCheckSub2API(
+        {
+            "usage": {},
+            "errors": {"717": {"status": 401, "message": "token_revoked"}},
+        }
+    )
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 0
+    assert result["material_blocked"] == 1
+    assert database.list_tasks(limit=10) == []
+    assert database.get_mapping(717)["status"] == "automation_blocked"
+    assert "缺材料阻止恢复：1" in notifier.messages[0][1]
+    assert "恢复处理：缺少OpenAI 密码" in notifier.messages[0][1]
+
+
 def test_scheduled_usage_check_inspects_passive_refresh_failure_for_real_401(database, settings):
     settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot(
@@ -1359,6 +1395,36 @@ def test_worker_scan_notifies_for_monitored_auth_failure(database, settings):
     assert "free" not in notifier.messages[0][1]
     assert "OAuth 异常：1" in notifier.messages[0][1]
     assert "team：present@example.com（ID 7）" in notifier.messages[0][1]
+
+
+def test_worker_scan_notifies_once_when_missing_material_blocks_recovery(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 7, "email": "present@example.com", "status": "active"}
+    )
+    database.replace_account_groups(7, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(
+        15, auto_relogin_enabled=True, scan_interval_seconds=900
+    )
+    sub2api = AuthFailureScanSub2API("邮箱: present@example.com")
+    sub2api.accounts[0]["groups"] = [{"id": 15, "name": "team"}]
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    first = coordinator.scan(source="worker")
+    second = coordinator.scan(source="worker")
+
+    assert first["auth_failures"] == 1
+    assert first["queued"] == 0
+    assert second["queued"] == 0
+    assert database.list_tasks(limit=10) == []
+    assert database.get_mapping(7)["status"] == "automation_blocked"
+    assert len(notifier.messages) == 1
+    assert "缺材料阻止恢复：1" in notifier.messages[0][1]
+    assert "未加入恢复：缺少OpenAI 密码" in notifier.messages[0][1]
 
 
 def test_worker_scan_does_not_repeat_notification_for_existing_recovery_task(database, settings):
