@@ -28,6 +28,9 @@ from .sub2api import AccountTestResult, Sub2APIClient, Sub2APIError
 from .totp import TOTPError
 
 
+CREDENTIAL_CHECK_BATCH_SIZE = 20
+
+
 class RecoveryFailure(Exception):
     def __init__(
         self,
@@ -696,6 +699,7 @@ class RecoveryCoordinator:
                 "group_names": group_names,
                 "accounts_total": len(accounts),
                 "accounts_checked": 0,
+                "accounts_unresolved": 0,
                 "healthy": 0,
                 "errors": 0,
                 "auth_failures": 0,
@@ -716,27 +720,25 @@ class RecoveryCoordinator:
                     "source": source,
                 },
             )
-            for start in range(0, len(accounts), 100):
-                batch = accounts[start : start + 100]
+            for start in range(0, len(accounts), CREDENTIAL_CHECK_BATCH_SIZE):
+                batch = accounts[start : start + CREDENTIAL_CHECK_BATCH_SIZE]
                 account_ids = [int(account["sub2api_account_id"]) for account in batch]
                 result["accounts_checked"] += len(batch)
                 try:
                     response = self.sub2api.query_account_usage_batch(account_ids, force=True)
                 except Sub2APIError as exc:
                     result["request_failures"] += 1
+                    result["accounts_unresolved"] += len(batch)
                     details.append(
                         {
                             "groups": group_names,
-                            "email": "检查接口",
-                            "account_id": "-",
+                            "email": f"检查接口（本批 {len(batch)} 个账号）",
+                            "account_id": f"{account_ids[0]}-{account_ids[-1]}",
                             "classification": "REQUEST_ERROR",
                             "reason": safe_error(exc),
                         }
                     )
-                    # A batch-level failure usually affects authentication or the whole
-                    # Sub2API service. Repeating the remaining batches adds load without
-                    # producing account-level evidence.
-                    break
+                    continue
                 usage = response.get("usage") or {}
                 errors = response.get("errors") or {}
                 for account in batch:
@@ -1479,6 +1481,7 @@ class RecoveryCoordinator:
             f"检查分组：{'、'.join(result.get('group_names') or []) or '无'}",
             f"目标账号：{result.get('accounts_total', 0)}",
             f"已提交检查：{result.get('accounts_checked', 0)}",
+            f"未取得结果：{result.get('accounts_unresolved', 0)}",
             f"正常：{result.get('healthy', 0)}",
             f"账号错误：{account_errors}",
             f"检查接口错误：{request_failures}",
@@ -2750,6 +2753,7 @@ def _account_test_technical_detail(result: AccountTestResult) -> dict[str, Any]:
 
 
 def _select_upstream_probe_model(models: list[dict[str, Any]]) -> str:
+    text_models: list[str] = []
     for model in models:
         model_id = str(model.get("id") or "").strip()
         if not model_id:
@@ -2757,8 +2761,15 @@ def _select_upstream_probe_model(models: list[dict[str, Any]]) -> str:
         lowered = model_id.lower()
         if any(marker in lowered for marker in ("image", "audio", "embedding", "search")):
             continue
-        return model_id
-    return ""
+        text_models.append(model_id)
+    by_lower = {model_id.lower(): model_id for model_id in text_models}
+    for preferred in ("gpt-6-luna", "gpt-5.6-luna"):
+        if preferred in by_lower:
+            return by_lower[preferred]
+    return next(
+        (model_id for model_id in text_models if "luna" in model_id.lower()),
+        text_models[0] if text_models else "",
+    )
 
 
 def _sub2api_technical_detail(error: Sub2APIError) -> dict[str, Any]:

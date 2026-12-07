@@ -8,7 +8,12 @@ from app.oauth import OAuthError
 from app.automatic_browser import AutomaticBrowserError
 from app.mailbox import MailboxError, MailboxEvidence
 from app.note_credentials import NoteCredentials
-from app.recovery import RecoveryCoordinator, RecoveryFailure, RecoveryRuntime
+from app.recovery import (
+    RecoveryCoordinator,
+    RecoveryFailure,
+    RecoveryRuntime,
+    _select_upstream_probe_model,
+)
 from app.sub2api import AccountTestResult, Sub2APIError
 
 
@@ -1085,6 +1090,67 @@ def test_scheduled_usage_check_deduplicates_accounts_without_normal_notification
     assert sub2api.usage_calls == [([701], True)]
     assert database.due_credential_check_groups() == []
     assert notifier.messages == []
+
+
+def test_scheduled_usage_check_uses_small_batches_and_continues_after_timeout(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    for account_id in range(800, 845):
+        database.upsert_account_snapshot(
+            {
+                "sub2api_account_id": account_id,
+                "email": f"batch-{account_id}@example.com",
+                "status": "active",
+            }
+        )
+        database.replace_account_groups(account_id, [{"id": 69, "name": "large"}])
+    database.update_account_group_policy(
+        69,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+    )
+
+    class PartiallyFailingUsageSub2API(UsageCheckSub2API):
+        def query_account_usage_batch(self, account_ids, *, force=True):
+            self.usage_calls.append((list(account_ids), force))
+            if len(self.usage_calls) == 1:
+                raise Sub2APIError(
+                    "query_account_usage_batch",
+                    None,
+                    "timed out",
+                    retryable=True,
+                )
+            return {
+                "usage": {str(account_id): {"source": "active"} for account_id in account_ids},
+                "errors": {},
+            }
+
+    sub2api = PartiallyFailingUsageSub2API({})
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert [len(call[0]) for call in sub2api.usage_calls] == [20, 20, 5]
+    assert result["accounts_checked"] == 45
+    assert result["accounts_unresolved"] == 20
+    assert result["healthy"] == 25
+    assert result["request_failures"] == 1
+    assert "未取得结果：20" in notifier.messages[0][1]
+
+
+def test_upstream_probe_prefers_gpt_6_luna():
+    models = [
+        {"id": "gpt-5.6-sol", "type": "model"},
+        {"id": "gpt-5.6-luna", "type": "model"},
+        {"id": "gpt-6-luna", "type": "model"},
+    ]
+
+    assert _select_upstream_probe_model(models) == "gpt-6-luna"
 
 
 def test_scheduled_usage_check_queues_only_oauth_401_and_reports_other_errors(database, settings):
