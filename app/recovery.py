@@ -435,7 +435,10 @@ class RecoveryCoordinator:
                 merged_credentials.update(raw.get("credentials") or {})
                 classification_snapshot["credentials"] = merged_credentials
                 classification = classify_account_snapshot(classification_snapshot)
-                if current.get("status") in {"account_disabled", "account_replaced"}:
+                if current.get("status") == "account_disabled":
+                    self._move_confirmed_disabled_account(int(account_id))
+                    continue
+                if current.get("status") == "account_replaced":
                     continue
                 if classification and classification.category == FailureClass.AUTH_FAILURE:
                     auth_failures += 1
@@ -829,9 +832,16 @@ class RecoveryCoordinator:
                                 mark_test=True,
                             )
                         continue
-                    if account.get("status") in {"account_disabled", "account_replaced"}:
+                    if account.get("status") == "account_disabled":
+                        move_result = self._move_confirmed_disabled_account(account_id)
                         detail["recovery_status"] = "terminal_account"
-                        detail["recovery_reason"] = "账号已确认停用或替换，不再自动恢复"
+                        detail["recovery_reason"] = move_result.get(
+                            "message", "账号已确认停用，不再自动恢复"
+                        )
+                        continue
+                    if account.get("status") == "account_replaced":
+                        detail["recovery_status"] = "terminal_account"
+                        detail["recovery_reason"] = "账号已替换，不再自动恢复"
                         continue
                     local_credentials = self.db.load_credentials(account_id)
                     previous_material = self._material_from_credentials(
@@ -937,6 +947,94 @@ class RecoveryCoordinator:
         result = self.sub2api.probe_account_with_model(account_id, model_id)
         self._log_upstream_probe(account_id, model_id, result)
         return result, model_id
+
+    def _move_confirmed_disabled_account(
+        self, account_id: int, *, task_id: str | None = None
+    ) -> dict[str, Any]:
+        memberships = self.db.account_groups_for(account_id)
+        policies = [
+            group
+            for group in memberships
+            if group.get("disabled_group_move_enabled")
+            and group.get("disabled_group_target_id")
+        ]
+        if not policies:
+            return {"status": "disabled", "message": "账号已确认停用，不再自动恢复"}
+        source_ids = {int(group["group_id"]) for group in policies}
+        target_ids = {int(group["disabled_group_target_id"]) for group in policies}
+        groups_by_id = {
+            int(group["group_id"]): group for group in self.db.list_account_groups()
+        }
+        source_names = [
+            str(groups_by_id[group_id].get("name") or group_id)
+            for group_id in sorted(source_ids)
+            if group_id in groups_by_id
+        ]
+        target_names = [
+            str(groups_by_id[group_id].get("name") or group_id)
+            for group_id in sorted(target_ids)
+            if group_id in groups_by_id
+        ]
+        try:
+            updated = self.sub2api.move_account_between_groups(
+                account_id,
+                source_group_ids=source_ids,
+                target_group_ids=target_ids,
+            )
+            remote_groups = updated.get("groups") if isinstance(updated, dict) else None
+            if not isinstance(remote_groups, list):
+                remote_group_ids = updated.get("group_ids") if isinstance(updated, dict) else []
+                remote_groups = [
+                    {
+                        "id": int(group_id),
+                        "name": str(
+                            groups_by_id.get(int(group_id), {}).get("name")
+                            or f"分组 #{group_id}"
+                        ),
+                    }
+                    for group_id in remote_group_ids or []
+                ]
+            self.db.replace_account_groups(account_id, remote_groups)
+            message = "已从{}移动到{}".format(
+                "、".join(source_names) or "来源分组",
+                "、".join(target_names) or "目标分组",
+            )
+            self.db.record_event(
+                "disabled_account_group_moved",
+                "Confirmed disabled account moved to configured group",
+                {
+                    "account_id": account_id,
+                    "source_group_ids": sorted(source_ids),
+                    "target_group_ids": sorted(target_ids),
+                },
+            )
+            if task_id:
+                self.db.append_log(
+                    task_id,
+                    level="INFO",
+                    stage="group_move",
+                    message=message,
+                    detail={
+                        "source_group_ids": sorted(source_ids),
+                        "target_group_ids": sorted(target_ids),
+                    },
+                )
+            return {"status": "moved", "message": message}
+        except Sub2APIError as exc:
+            message = f"封号分组移动失败：{safe_error(exc)}"
+            self.db.record_event(
+                "disabled_account_group_move_failed",
+                "Could not move confirmed disabled account to configured group",
+                {"account_id": account_id, "reason": safe_error(exc)},
+            )
+            if task_id:
+                self.db.append_log(
+                    task_id,
+                    level="ERROR",
+                    stage="group_move",
+                    message=message,
+                )
+            return {"status": "failed", "message": message}
 
     def sync_materials(self, *, source: str = "worker-daily") -> dict[str, int]:
         """Read every remote account note and refresh local automation-material status."""
@@ -1550,6 +1648,16 @@ class RecoveryCoordinator:
         ]
         if task.get("error_reason"):
             lines.append(f"原因：{safe_error(task['error_reason'])}")
+        group_move_log = next(
+            (
+                log
+                for log in reversed(self.db.list_logs(task_id))
+                if log.get("stage") == "group_move"
+            ),
+            None,
+        )
+        if group_move_log:
+            lines.append(f"分组处理：{safe_error(group_move_log.get('message'))}")
         if status == "succeeded":
             credentials = self.db.load_credentials(int(task["sub2api_account_id"]))
             lines.append(f"套餐：{str(credentials.get('plan_type') or '未知')}")
@@ -1988,6 +2096,8 @@ class RecoveryCoordinator:
                     evidence_id=evidence_id,
                     evidence_error=evidence_error,
                 )
+                if account_disabled:
+                    self._move_confirmed_disabled_account(account_id, task_id=task_id)
                 return
             except RecoveryFailure:
                 raise

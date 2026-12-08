@@ -1089,6 +1089,8 @@ function renderAccountGroups() {
     <td><label class="switch-label"><input type="checkbox" data-credential-check-enabled="${escapeHtml(group.group_id)}" ${group.credential_check_enabled ? "checked" : ""} /><span>${group.credential_check_enabled ? "已启用" : "已关闭"}</span></label></td>
     <td><select data-credential-check-interval="${escapeHtml(group.group_id)}" ${group.credential_check_enabled ? "" : "disabled"}><option value="900">15 分钟</option><option value="3600">1 小时</option><option value="21600">6 小时</option><option value="43200">12 小时</option><option value="86400">24 小时</option><option value="259200">3 天</option><option value="604800">7 天</option><option value="2592000">30 天</option></select></td>
     <td>${escapeHtml(formatDate(group.last_credential_check_at))}</td>
+    <td><label class="switch-label"><input type="checkbox" data-disabled-move-enabled="${escapeHtml(group.group_id)}" ${group.disabled_group_move_enabled ? "checked" : ""} /><span>${group.disabled_group_move_enabled ? "已启用" : "已关闭"}</span></label></td>
+    <td><select data-disabled-move-target="${escapeHtml(group.group_id)}" ${group.disabled_group_move_enabled ? "" : "disabled"}><option value="">选择目标分组</option>${groups.filter((target) => String(target.group_id) !== String(group.group_id)).map((target) => `<option value="${escapeHtml(target.group_id)}">${escapeHtml(target.name)}</option>`).join("")}</select></td>
     <td><button class="mini-button" type="button" data-save-group-policy="${escapeHtml(group.group_id)}">保存</button></td>
   </tr>`).join("");
   groups.forEach((group) => {
@@ -1096,6 +1098,8 @@ function renderAccountGroups() {
     if (select) select.value = [300, 900, 3600, 21600, 86400, 604800].includes(Number(group.scan_interval_seconds)) ? String(group.scan_interval_seconds) : "86400";
     const checkSelect = body.querySelector(`[data-credential-check-interval="${CSS.escape(String(group.group_id))}"]`);
     if (checkSelect) checkSelect.value = [900, 3600, 21600, 43200, 86400, 259200, 604800, 2592000].includes(Number(group.credential_check_interval_seconds)) ? String(group.credential_check_interval_seconds) : "86400";
+    const moveTarget = body.querySelector(`[data-disabled-move-target="${CSS.escape(String(group.group_id))}"]`);
+    if (moveTarget) moveTarget.value = group.disabled_group_target_id ? String(group.disabled_group_target_id) : "";
   });
 }
 
@@ -1104,10 +1108,13 @@ async function saveAccountGroupPolicy(groupId) {
   const interval = Number(document.querySelector(`[data-group-interval="${CSS.escape(String(groupId))}"]`).value);
   const credentialCheckEnabled = document.querySelector(`[data-credential-check-enabled="${CSS.escape(String(groupId))}"]`).checked;
   const credentialCheckInterval = Number(document.querySelector(`[data-credential-check-interval="${CSS.escape(String(groupId))}"]`).value);
+  const disabledMoveEnabled = document.querySelector(`[data-disabled-move-enabled="${CSS.escape(String(groupId))}"]`).checked;
+  const disabledMoveTargetValue = document.querySelector(`[data-disabled-move-target="${CSS.escape(String(groupId))}"]`).value;
+  const disabledMoveTargetId = disabledMoveTargetValue ? Number(disabledMoveTargetValue) : null;
   const button = document.querySelector(`[data-save-group-policy="${CSS.escape(String(groupId))}"]`);
   button.disabled = true;
   try {
-    await api(`/api/v1/account-groups/${encodeURIComponent(groupId)}/policy`, { method: "PUT", body: JSON.stringify({ auto_relogin_enabled: enabled, scan_interval_seconds: interval, credential_check_enabled: credentialCheckEnabled, credential_check_interval_seconds: credentialCheckInterval }) });
+    await api(`/api/v1/account-groups/${encodeURIComponent(groupId)}/policy`, { method: "PUT", body: JSON.stringify({ auto_relogin_enabled: enabled, scan_interval_seconds: interval, credential_check_enabled: credentialCheckEnabled, credential_check_interval_seconds: credentialCheckInterval, disabled_group_move_enabled: disabledMoveEnabled, disabled_group_target_id: disabledMoveTargetId }) });
     await loadAll();
   } catch (error) {
     alert(error.message);
@@ -1867,10 +1874,12 @@ $("#account-search").addEventListener("input", renderAccounts);
 $("#account-filter").addEventListener("change", renderAccounts);
 $("#account-group-filter").addEventListener("change", () => { loadAll().catch((error) => { alert(error.message); }); });
 $("#group-policies-body").addEventListener("change", (event) => {
-  const checkbox = event.target.closest("input[data-group-enabled], input[data-credential-check-enabled]");
+  const checkbox = event.target.closest("input[data-group-enabled], input[data-credential-check-enabled], input[data-disabled-move-enabled]");
   if (!checkbox) return;
-  const groupId = checkbox.dataset.groupEnabled || checkbox.dataset.credentialCheckEnabled;
-  const intervalAttribute = checkbox.dataset.groupEnabled !== undefined ? "data-group-interval" : "data-credential-check-interval";
+  const groupId = checkbox.dataset.groupEnabled || checkbox.dataset.credentialCheckEnabled || checkbox.dataset.disabledMoveEnabled;
+  const intervalAttribute = checkbox.dataset.groupEnabled !== undefined
+    ? "data-group-interval"
+    : (checkbox.dataset.credentialCheckEnabled !== undefined ? "data-credential-check-interval" : "data-disabled-move-target");
   const select = document.querySelector(`[${intervalAttribute}="${CSS.escape(groupId)}"]`);
   if (select) select.disabled = !checkbox.checked;
   const label = checkbox.closest(".switch-label")?.querySelector("span");

@@ -61,6 +61,8 @@ def test_accounts_endpoint_includes_accounts_beyond_default_database_page(settin
                     "credential_check_enabled": 0,
                     "credential_check_interval_seconds": 86400,
                     "last_credential_check_at": None,
+                    "disabled_group_move_enabled": 0,
+                    "disabled_group_target_id": None,
             }
         ]
 

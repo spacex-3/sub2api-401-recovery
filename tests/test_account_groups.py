@@ -47,6 +47,8 @@ def test_account_group_policy_is_disabled_by_default_and_exposed_on_accounts(dat
     assert group["auto_relogin_enabled"] == 0
     assert group["credential_check_enabled"] == 0
     assert group["credential_check_interval_seconds"] == 86400
+    assert group["disabled_group_move_enabled"] == 0
+    assert group["disabled_group_target_id"] is None
     assert database.account_groups_for(41)[0]["group_id"] == 9
     assert database.due_relogin_groups() == []
     assert database.due_credential_check_groups() == []
@@ -131,6 +133,46 @@ def test_account_group_policy_api_updates_credential_check_fields(settings):
         assert updated.status_code == 200
         assert updated.json()["credential_check_enabled"] == 1
         assert updated.json()["credential_check_interval_seconds"] == 21600
+
+
+def test_account_group_policy_api_configures_disabled_account_target(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        database = client.app.state.runtime.db
+        database.upsert_account_snapshot({"sub2api_account_id": 144, "email": "source@example.com"})
+        database.replace_account_groups(144, [{"id": 112, "name": "来源"}])
+        database.upsert_account_snapshot({"sub2api_account_id": 145, "email": "target@example.com"})
+        database.replace_account_groups(145, [{"id": 113, "name": "封号归档"}])
+
+        updated = client.put(
+            "/api/v1/account-groups/112/policy",
+            headers=headers,
+            json={
+                "auto_relogin_enabled": False,
+                "scan_interval_seconds": 86400,
+                "credential_check_enabled": False,
+                "credential_check_interval_seconds": 86400,
+                "disabled_group_move_enabled": True,
+                "disabled_group_target_id": 113,
+            },
+        )
+
+        assert updated.status_code == 200
+        assert updated.json()["disabled_group_move_enabled"] == 1
+        assert updated.json()["disabled_group_target_id"] == 113
+
+        invalid = client.put(
+            "/api/v1/account-groups/112/policy",
+            headers=headers,
+            json={
+                "auto_relogin_enabled": False,
+                "scan_interval_seconds": 86400,
+                "disabled_group_move_enabled": True,
+                "disabled_group_target_id": 112,
+            },
+        )
+        assert invalid.status_code == 422
 
 
 def test_group_policy_gates_automatic_relogin_queue(database, settings):

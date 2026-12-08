@@ -229,6 +229,46 @@ class Sub2APIClient:
             operation="delete_account",
         )
 
+    def move_account_between_groups(
+        self,
+        account_id: int,
+        *,
+        source_group_ids: set[int],
+        target_group_ids: set[int],
+    ) -> dict[str, Any]:
+        """Replace selected source memberships with targets while preserving all others."""
+        account = self.get_account(account_id)
+        current_group_ids = _account_group_ids(account)
+        desired_group_ids = sorted(
+            (current_group_ids - set(source_group_ids)) | set(target_group_ids)
+        )
+        if desired_group_ids == sorted(current_group_ids):
+            return account
+        result = self._request(
+            "POST",
+            "/api/v1/admin/accounts/bulk-update",
+            operation="move_account_between_groups",
+            json={"account_ids": [account_id], "group_ids": desired_group_ids},
+            headers={"Content-Type": "application/json"},
+        )
+        if isinstance(result, dict) and int(result.get("failed") or 0) > 0:
+            raise Sub2APIError(
+                "move_account_between_groups",
+                200,
+                "Sub2API rejected the account group update",
+            )
+        updated = self.get_account(account_id)
+        updated_group_ids = _account_group_ids(updated)
+        if not set(target_group_ids).issubset(updated_group_ids) or (
+            set(source_group_ids) & updated_group_ids
+        ):
+            raise Sub2APIError(
+                "move_account_between_groups",
+                200,
+                "Sub2API did not apply the requested account group update",
+            )
+        return updated
+
     def export_account_credentials(self, account_id: int) -> dict[str, Any] | None:
         data = self._request(
             "GET",
@@ -339,6 +379,27 @@ def _extract_status_code(message: str) -> int | None:
 
     match = re.search(r"(?<!\d)(401|403|429|5\d\d)(?!\d)", str(message or ""))
     return int(match.group(1)) if match else None
+
+
+def _account_group_ids(account: dict[str, Any]) -> set[int]:
+    values: list[Any] = []
+    if isinstance(account.get("group_ids"), list):
+        values.extend(account["group_ids"])
+    if isinstance(account.get("groups"), list):
+        values.extend(
+            group.get("id")
+            for group in account["groups"]
+            if isinstance(group, dict)
+        )
+    result: set[int] = set()
+    for value in values:
+        try:
+            group_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if group_id > 0:
+            result.add(group_id)
+    return result
 
 
 def _unwrap_data(payload: Any) -> Any:

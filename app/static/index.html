@@ -72,8 +72,8 @@
           </section>
 
           <section id="view-group-policies" class="view-section content-section hidden">
-            <div class="section-heading compact-heading"><div><h3>分组策略</h3><p class="muted">异常自动恢复读取 Sub2API 已记录的状态；次数检查会按周期主动刷新账号用量与凭证状态，不会发起模型请求。</p></div></div>
-            <div class="table-wrap"><table><thead><tr><th>Sub2API 分组</th><th>账号数</th><th>异常自动恢复</th><th>状态扫描周期</th><th>上次状态扫描</th><th>次数检查</th><th>检查周期</th><th>上次次数检查</th><th>操作</th></tr></thead><tbody id="group-policies-body"></tbody></table></div>
+            <div class="section-heading compact-heading"><div><h3>分组策略</h3><p class="muted">异常自动恢复读取 Sub2API 状态；次数检查按周期刷新凭证，模糊失败时执行一次模型复核；确认封号后可移动到指定分组。</p></div></div>
+            <div class="table-wrap"><table><thead><tr><th>Sub2API 分组</th><th>账号数</th><th>异常自动恢复</th><th>状态扫描周期</th><th>上次状态扫描</th><th>次数检查</th><th>检查周期</th><th>上次次数检查</th><th>封号自动移动</th><th>目标分组</th><th>操作</th></tr></thead><tbody id="group-policies-body"></tbody></table></div>
             <div id="group-policies-empty" class="empty hidden">正在等待账号同步分组信息。</div>
           </section>
 
@@ -194,6 +194,6 @@
         <div class="dialog-actions"><button id="check-update" class="button secondary" type="button">检查更新</button><a id="release-link" class="button quiet hidden" target="_blank" rel="noreferrer">发行说明</a><button id="start-update" class="button primary" type="button" disabled>立即更新</button></div>
       </form>
     </dialog>
-    <script src="/static/app.js?v=credential-check-v1" defer></script>
+    <script src="/static/app.js?v=disabled-group-move-v1" defer></script>
   </body>
 </html>

@@ -93,6 +93,8 @@ class Database:
                         credential_check_enabled INTEGER NOT NULL DEFAULT 0,
                         credential_check_interval_seconds INTEGER NOT NULL DEFAULT 86400,
                         last_credential_check_at TEXT,
+                        disabled_group_move_enabled INTEGER NOT NULL DEFAULT 0,
+                        disabled_group_target_id INTEGER,
                         updated_at TEXT NOT NULL
                     );
 
@@ -294,6 +296,15 @@ class Database:
                 if "last_credential_check_at" not in group_columns:
                     conn.execute(
                         "ALTER TABLE account_groups ADD COLUMN last_credential_check_at TEXT"
+                    )
+                if "disabled_group_move_enabled" not in group_columns:
+                    conn.execute(
+                        "ALTER TABLE account_groups ADD COLUMN disabled_group_move_enabled "
+                        "INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "disabled_group_target_id" not in group_columns:
+                    conn.execute(
+                        "ALTER TABLE account_groups ADD COLUMN disabled_group_target_id INTEGER"
                     )
                 self._migrate_mailbox_pool(conn)
                 runtime_meta_columns = {
@@ -686,7 +697,8 @@ class Database:
                 """
                 SELECT g.group_id, g.name, g.auto_relogin_enabled, g.scan_interval_seconds,
                        g.last_relogin_scan_at, g.credential_check_enabled,
-                       g.credential_check_interval_seconds, g.last_credential_check_at
+                       g.credential_check_interval_seconds, g.last_credential_check_at,
+                       g.disabled_group_move_enabled, g.disabled_group_target_id
                 FROM account_groups g
                 JOIN account_group_memberships m ON m.group_id=g.group_id
                 WHERE m.sub2api_account_id=?
@@ -704,11 +716,14 @@ class Database:
         scan_interval_seconds: int,
         credential_check_enabled: bool | None = None,
         credential_check_interval_seconds: int | None = None,
+        disabled_group_move_enabled: bool | None = None,
+        disabled_group_target_id: int | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
             existing = conn.execute(
-                "SELECT credential_check_enabled, credential_check_interval_seconds "
+                "SELECT credential_check_enabled, credential_check_interval_seconds, "
+                "disabled_group_move_enabled, disabled_group_target_id "
                 "FROM account_groups WHERE group_id=?",
                 (group_id,),
             ).fetchone()
@@ -724,6 +739,27 @@ class Database:
                 if credential_check_interval_seconds is None
                 else credential_check_interval_seconds
             )
+            move_enabled = (
+                bool(existing["disabled_group_move_enabled"])
+                if disabled_group_move_enabled is None
+                else disabled_group_move_enabled
+            )
+            move_target_id = (
+                existing["disabled_group_target_id"]
+                if disabled_group_target_id is None
+                else disabled_group_target_id
+            )
+            if move_enabled:
+                if not move_target_id:
+                    raise ValueError("封号自动移动必须选择目标分组")
+                if int(move_target_id) == group_id:
+                    raise ValueError("封号自动移动的目标分组不能与来源分组相同")
+                target = conn.execute(
+                    "SELECT 1 FROM account_groups WHERE group_id=?",
+                    (int(move_target_id),),
+                ).fetchone()
+                if not target:
+                    raise ValueError("封号自动移动的目标分组不存在")
             cursor = conn.execute(
                 """
                 UPDATE account_groups
@@ -733,6 +769,7 @@ class Database:
                     credential_check_enabled=?, credential_check_interval_seconds=?,
                     last_credential_check_at=CASE WHEN credential_check_enabled <> ? THEN NULL
                                                   ELSE last_credential_check_at END,
+                    disabled_group_move_enabled=?, disabled_group_target_id=?,
                     updated_at=?
                 WHERE group_id=?
                 """,
@@ -743,6 +780,8 @@ class Database:
                     int(check_enabled),
                     check_interval,
                     int(check_enabled),
+                    int(move_enabled),
+                    int(move_target_id) if move_target_id else None,
                     now,
                     group_id,
                 ),

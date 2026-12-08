@@ -73,6 +73,43 @@ def test_delete_account_uses_admin_delete_endpoint(settings):
     assert captured == {"method": "DELETE", "path": "/api/v1/admin/accounts/302"}
 
 
+def test_move_account_between_groups_preserves_unrelated_memberships(settings):
+    requests = []
+    details = [
+        {"id": 302, "group_ids": [19, 30]},
+        {
+            "id": 302,
+            "group_ids": [20, 30],
+            "groups": [{"id": 20, "name": "封号"}, {"id": 30, "name": "其他"}],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json={"code": 0, "data": details.pop(0)})
+        payload = __import__("json").loads(request.content)
+        assert payload == {"account_ids": [302], "group_ids": [20, 30]}
+        return httpx.Response(200, json={"code": 0, "data": {"success": 1, "failed": 0}})
+
+    client = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        result = client.move_account_between_groups(
+            302,
+            source_group_ids={19},
+            target_group_ids={20},
+        )
+    finally:
+        client.close()
+
+    assert result["group_ids"] == [20, 30]
+    assert requests == [
+        ("GET", "/api/v1/admin/accounts/302"),
+        ("POST", "/api/v1/admin/accounts/bulk-update"),
+        ("GET", "/api/v1/admin/accounts/302"),
+    ]
+
+
 def test_usage_batch_uses_force_refresh_endpoint(settings):
     captured = {}
 

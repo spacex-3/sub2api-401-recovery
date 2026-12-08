@@ -76,6 +76,8 @@ class AccountGroupPolicyUpdate(BaseModel):
     credential_check_interval_seconds: int | None = Field(
         default=None, ge=300, le=2_592_000
     )
+    disabled_group_move_enabled: bool | None = None
+    disabled_group_target_id: int | None = Field(default=None, ge=1)
 
 
 class MailboxPayload(BaseModel):
@@ -430,9 +432,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 scan_interval_seconds=payload.scan_interval_seconds,
                 credential_check_enabled=payload.credential_check_enabled,
                 credential_check_interval_seconds=payload.credential_check_interval_seconds,
+                disabled_group_move_enabled=payload.disabled_group_move_enabled,
+                disabled_group_target_id=payload.disabled_group_target_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="分组不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/v1/mailboxes")
     def mailboxes(

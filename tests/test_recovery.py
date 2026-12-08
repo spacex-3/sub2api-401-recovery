@@ -1299,6 +1299,72 @@ def test_scheduled_usage_check_inspects_passive_refresh_failure_for_real_401(dat
     assert "OAuth 401：1" in notifier.messages[0][1]
 
 
+def test_scheduled_usage_check_moves_confirmed_disabled_account_to_target_group(database, settings):
+    settings.bark_url = "https://api.day.app/device-key"
+    database.upsert_account_snapshot(
+        {
+            "sub2api_account_id": 718,
+            "email": "archive@example.com",
+            "status": "account_disabled",
+        }
+    )
+    database.replace_account_groups(
+        718,
+        [{"id": 70, "name": "0刀team"}, {"id": 72, "name": "保留分组"}],
+    )
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 719, "email": "target@example.com", "status": "active"}
+    )
+    database.replace_account_groups(719, [{"id": 71, "name": "0刀已封号"}])
+    database.update_account_group_policy(
+        70,
+        auto_relogin_enabled=False,
+        scan_interval_seconds=86400,
+        credential_check_enabled=True,
+        credential_check_interval_seconds=3600,
+        disabled_group_move_enabled=True,
+        disabled_group_target_id=71,
+    )
+
+    class MovingUsageSub2API(UsageCheckSub2API):
+        def __init__(self):
+            super().__init__(
+                {
+                    "usage": {},
+                    "errors": {"718": {"status": 401, "message": "token_revoked"}},
+                }
+            )
+            self.moves = []
+
+        def move_account_between_groups(
+            self, account_id, *, source_group_ids, target_group_ids
+        ):
+            self.moves.append((account_id, source_group_ids, target_group_ids))
+            return {
+                "id": account_id,
+                "group_ids": [71, 72],
+                "groups": [
+                    {"id": 71, "name": "0刀已封号"},
+                    {"id": 72, "name": "保留分组"},
+                ],
+            }
+
+    sub2api = MovingUsageSub2API()
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, sub2api, FakeOAuth(), settings)
+    )
+    notifier = CapturingNotifier()
+    coordinator.notifier = notifier
+
+    result = coordinator.check_due_group_credentials()
+
+    assert result["auth_failures"] == 1
+    assert result["queued"] == 0
+    assert sub2api.moves == [(718, {70}, {71})]
+    assert {group["group_id"] for group in database.account_groups_for(718)} == {71, 72}
+    assert "恢复处理：已从0刀team移动到0刀已封号" in notifier.messages[0][1]
+
+
 def test_scheduled_usage_check_uses_model_to_clear_error_without_normal_notification(database, settings):
     settings.bark_url = "https://api.day.app/device-key"
     database.upsert_account_snapshot(
