@@ -62,6 +62,8 @@ DASHBOARD_SETTING_GROUPS: tuple[dict[str, Any], ...] = (
             {"key": "automation_require_complete_notes", "label": "缺少登录必需材料时阻止自动化", "type": "boolean"},
             {"key": "automation_browser_retries", "label": "浏览器启动重试次数", "type": "integer", "min": 1, "max": 10},
             {"key": "automation_challenge_timeout_seconds", "label": "安全挑战等待（秒）", "type": "integer", "min": 10, "max": 3600},
+            {"key": "automation_challenge_cooldown_failures", "label": "安全挑战连续失败冷却阈值", "type": "integer", "min": 1, "max": 20},
+            {"key": "automation_challenge_cooldown_seconds", "label": "安全挑战冷却（秒）", "type": "integer", "min": 900, "max": 604800},
             {"key": "automation_retry_forever", "label": "可重试问题持续重试", "type": "boolean"},
             {"key": "automation_retry_backoff_seconds", "label": "自动重试等待（秒）", "type": "integer", "min": 60, "max": 604800},
             {"key": "automation_cdp_url", "label": "Chromium CDP 地址", "type": "secret"},
@@ -208,6 +210,8 @@ class Settings(BaseSettings):
     automation_require_complete_notes: bool = True
     automation_browser_retries: int = 2
     automation_challenge_timeout_seconds: int = 90
+    automation_challenge_cooldown_failures: int = 3
+    automation_challenge_cooldown_seconds: int = 10800
     automation_retry_forever: bool = True
     automation_retry_backoff_seconds: int = 900
     automation_cdp_url: str = ""

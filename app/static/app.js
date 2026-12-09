@@ -422,6 +422,7 @@ function humanizeLogMessage(log) {
     return `自动授权未启动，缺少：${message.slice("Automatic authorization requires: ".length)}。`;
   }
   if (message.startsWith("Automatic reauthorization will retry")) return "遇到临时问题，已安排自动重新授权重试。";
+  if (message.startsWith("Automatic reauthorization is cooling down")) return "连续安全验证未通过，已进入较长冷却期后再重试。";
   if (message.startsWith("Recovery will retry")) return "遇到临时问题，任务将按退避策略自动重试。";
   if (message.startsWith("Detected an OAuth authentication failure")) return "发现 OAuth 认证失败，已创建恢复任务。";
   if (message.startsWith("Account test detected an OAuth authentication failure")) return "状态检查发现 OAuth 认证失败，已创建恢复任务。";

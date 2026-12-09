@@ -588,6 +588,44 @@ def test_automatic_security_failure_is_requeued_with_backoff(database, settings)
     assert database.get_mapping(10)["status"] == "recovering"
 
 
+def test_repeated_security_failures_use_long_cooldown(database, settings):
+    settings.automation_retry_backoff_seconds = 900
+    settings.automation_challenge_cooldown_failures = 3
+    settings.automation_challenge_cooldown_seconds = 10800
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 11, "email": "cooldown@example.com", "status": "auth_failed"}
+    )
+    task_id, _ = database.create_task(11, trigger="test")
+    classification = Classification(FailureClass.AUTH_FAILURE, "token revoked", True)
+    coordinator = RecoveryCoordinator(
+        RecoveryRuntime(database, FakeSub2API(), ReauthOAuth(), settings)
+    )
+    reason = "OAuth security challenge did not clear before timeout"
+
+    coordinator._schedule_automatic_retry(
+        task_id, 11, reason, classification, failure_stage="security_challenge"
+    )
+    database.force_retry_task(task_id)
+    coordinator._schedule_automatic_retry(
+        task_id, 11, reason, classification, failure_stage="security_challenge"
+    )
+    database.force_retry_task(task_id)
+    coordinator._schedule_automatic_retry(
+        task_id, 11, reason, classification, failure_stage="security_challenge"
+    )
+
+    task = database.get_task(task_id)
+    logs = database.list_logs(task_id)
+    cooldown_log = logs[-1]
+    assert task["status"] == "queued"
+    assert cooldown_log["message"] == (
+        "Automatic reauthorization is cooling down after repeated security challenges"
+    )
+    assert cooldown_log["detail"]["consecutive_failures"] == 3
+    assert cooldown_log["detail"]["backoff_seconds"] == 10800
+    assert cooldown_log["detail"]["cooldown_applied"] is True
+
+
 def test_account_disabled_browser_result_sets_explicit_terminal_status(database, settings):
     settings.playwright_enabled = True
     database.upsert_account_snapshot(

@@ -2059,7 +2059,13 @@ class RecoveryCoordinator:
                             evidence_id=evidence_id,
                             evidence_error=evidence_error,
                         )
-                    self._schedule_automatic_retry(task_id, account_id, message, classification)
+                    self._schedule_automatic_retry(
+                        task_id,
+                        account_id,
+                        message,
+                        classification,
+                        failure_stage=getattr(exc, "stage", None),
+                    )
                     return
                 if isinstance(exc, AutomaticBrowserError) and exc.retryable and attempt < self.settings.recovery_max_attempts:
                     self._retry_task({"id": task_id, "attempt": attempt}, message)
@@ -2455,8 +2461,19 @@ class RecoveryCoordinator:
         account_id: int,
         reason: str,
         classification: Classification,
+        *,
+        failure_stage: str | None = None,
     ) -> None:
         delay = max(60, self.settings.automation_retry_backoff_seconds)
+        consecutive_failures = 0
+        cooldown_applied = False
+        if failure_stage == "security_challenge":
+            consecutive_failures = self._consecutive_automatic_failures(
+                task_id, failure_stage
+            )
+            if consecutive_failures >= self.settings.automation_challenge_cooldown_failures:
+                delay = max(delay, self.settings.automation_challenge_cooldown_seconds)
+                cooldown_applied = True
         available_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec="seconds")
         self.db.finish_task(
             task_id,
@@ -2475,9 +2492,38 @@ class RecoveryCoordinator:
         self._log(
             task_id,
             "retry_wait",
-            "Automatic reauthorization will retry after a transient browser or security failure",
-            {"classification": classification.category.value, "raw_reason": safe_error(reason)},
+            (
+                "Automatic reauthorization is cooling down after repeated security challenges"
+                if cooldown_applied
+                else "Automatic reauthorization will retry after a transient browser or security failure"
+            ),
+            {
+                "classification": classification.category.value,
+                "raw_reason": safe_error(reason),
+                "failure_stage": failure_stage,
+                "consecutive_failures": consecutive_failures,
+                "backoff_seconds": delay,
+                "cooldown_applied": cooldown_applied,
+            },
         )
+
+    def _consecutive_automatic_failures(self, task_id: str, failure_stage: str) -> int:
+        count = 1
+        for log in reversed(self.db.list_logs(task_id)):
+            if log.get("stage") != "retry_wait" or not str(log.get("message") or "").startswith(
+                "Automatic reauthorization"
+            ):
+                continue
+            detail = log.get("detail") or {}
+            previous_stage = detail.get("failure_stage")
+            if not previous_stage:
+                previous_reason = str(detail.get("raw_reason") or "").lower()
+                if "security challenge" in previous_reason or "cloudflare challenge" in previous_reason:
+                    previous_stage = "security_challenge"
+            if previous_stage != failure_stage:
+                break
+            count += 1
+        return count
 
     def _retry_task(self, task: dict[str, Any], reason: str) -> None:
         task_id = str(task["id"])
