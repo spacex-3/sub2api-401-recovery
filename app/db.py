@@ -676,6 +676,20 @@ class Database:
             )
             conn.commit()
 
+    def upsert_group_catalog(self, groups: list[dict[str, Any]]) -> None:
+        """Refresh group names without changing policies or account memberships."""
+        now = utc_now()
+        with self.connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO account_groups(group_id, name, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at
+                """,
+                [(group["id"], group["name"], now) for group in groups],
+            )
+            conn.commit()
+
     def list_account_groups(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(

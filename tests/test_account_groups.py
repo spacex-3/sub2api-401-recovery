@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.oauth import TokenSet
+from app.sub2api import Sub2APIClient
 from app.main import create_app
 from app.recovery import RecoveryCoordinator, RecoveryRuntime
 
@@ -89,7 +92,8 @@ def test_enabled_credential_check_policy_is_due_then_records_check(database):
     assert database.due_credential_check_groups() == []
 
 
-def test_account_group_policy_api_updates_only_known_group(settings):
+def test_account_group_policy_api_updates_only_known_group(settings, monkeypatch):
+    monkeypatch.setattr(Sub2APIClient, "list_groups", lambda self: [])
     with TestClient(create_app(settings)) as client:
         login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -193,3 +197,71 @@ def test_group_policy_gates_automatic_relogin_queue(database, settings):
     enabled = coordinator.scan()
     assert enabled["queued"] == 1
     assert database.list_tasks(limit=10)[0]["trigger"] == "automatic-scan"
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(503, json={"message": "unavailable"}),
+    httpx.Response(200, json={"data": {"unexpected": []}}),
+    httpx.Response(200, json={"data": [{"id": "invalid", "name": "bad", "platform": "openai"}]}),
+])
+def test_group_catalog_exposes_empty_targets_and_preserves_policy_on_failure(settings, monkeypatch, failure):
+    clock = [100.0]
+    monkeypatch.setattr("app.main.monotonic", lambda: clock[0])
+    calls = []
+    response = [httpx.Response(200, json={"code": 0, "data": [
+        {"id": 10, "name": "renamed source", "platform": "openai"},
+        {"id": 21, "name": "free封号", "platform": "openai"},
+        {"id": 22, "name": "team封号", "platform": "openai"},
+        {"id": 23, "name": "other platform", "platform": "anthropic"},
+    ]})]
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/admin/groups/all"
+        return response[0]
+
+    with TestClient(create_app(settings)) as client:
+        rt = client.app.state.runtime
+        rt.sub2api.close()
+        rt.sub2api = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+        db = rt.db
+        db.upsert_account_snapshot({"sub2api_account_id": 41, "email": "source@example.com"})
+        db.replace_account_groups(41, [{"id": 10, "name": "source"}])
+        db.update_account_group_policy(10, auto_relogin_enabled=True, scan_interval_seconds=900)
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        assert client.get("/api/v1/account-groups").status_code == 401
+        assert calls == []
+        result = client.get("/api/v1/account-groups", headers=headers)
+        assert result.status_code == 200
+        groups = {g["group_id"]: g for g in result.json()["items"]}
+        assert set(groups) == {10, 21, 22}
+        assert groups[10]["name"] == "renamed source"
+        assert groups[10]["account_count"] == 1
+        assert groups[10]["auto_relogin_enabled"] == 1
+        assert groups[10]["scan_interval_seconds"] == 900
+        assert groups[21]["account_count"] == groups[22]["account_count"] == 0
+        assert groups[21]["auto_relogin_enabled"] == groups[22]["credential_check_enabled"] == 0
+        assert db.account_groups_for(41)[0]["group_id"] == 10
+        updated = client.put("/api/v1/account-groups/10/policy", headers=headers, json={
+            "auto_relogin_enabled": True, "scan_interval_seconds": 900,
+            "disabled_group_move_enabled": True, "disabled_group_target_id": 22,
+        })
+        assert updated.status_code == 200
+        before = db.list_account_groups()
+        # Polls reuse the catalog; later outages/malformed responses retain all policies.
+        response[0] = failure
+        client.get("/api/v1/account-groups", headers=headers)
+        assert len(calls) == 1
+        clock[0] += 31
+        cached = client.get("/api/v1/account-groups", headers=headers)
+        assert cached.status_code == 200
+        assert cached.json()["items"] == before
+        assert len(calls) == 2
+        # A settings reload invalidates the cache for a changed upstream connection.
+        rt.reload_settings()
+        rt.sub2api.close()
+        rt.sub2api = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+        client.get("/api/v1/account-groups", headers=headers)
+        assert len(calls) == 3

@@ -4,6 +4,8 @@ import html
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any, Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
@@ -108,6 +110,8 @@ class AppRuntime:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.base_settings = settings.model_copy(deep=True)
+        self._group_catalog_lock = Lock()
+        self._group_catalog_next_refresh = 0.0
         self.db = Database(settings.database_path, SecretBox(settings.encryption_key), settings.evidence_dir)
         self.db.initialize()
         self.reload_settings(rebuild=False)
@@ -116,6 +120,7 @@ class AppRuntime:
         self.coordinator = RecoveryCoordinator(RecoveryRuntime(self.db, self.sub2api, self.oauth, settings))
 
     def reload_settings(self, *, rebuild: bool = True) -> None:
+        self._group_catalog_next_refresh = 0.0
         overrides = self.db.load_runtime_settings()
         apply_dashboard_settings(self.settings, overrides, base_settings=self.base_settings)
         self.settings.validate_runtime(require_sub2api=False)
@@ -129,6 +134,21 @@ class AppRuntime:
         self.coordinator.reconfigure(self.sub2api, self.oauth)
         old_sub2api.close()
         old_oauth.close()
+
+    def refresh_group_catalog(self) -> None:
+        # Dashboard polling must not repeatedly fetch the full upstream catalog.
+        with self._group_catalog_lock:
+            if monotonic() < self._group_catalog_next_refresh:
+                return
+            try:
+                self.db.upsert_group_catalog(self.sub2api.list_groups())
+            except Sub2APIError as exc:
+                # Preserve local policies and groups during an upstream outage.
+                logging.getLogger(__name__).warning(
+                    "Group catalog sync failed (HTTP %s); retaining cached groups", exc.status_code
+                )
+            finally:
+                self._group_catalog_next_refresh = monotonic() + 30
 
     def update_settings(
         self,
@@ -415,6 +435,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rt: AppRuntime = Depends(runtime),
         _: SessionToken = Depends(auth_required),
     ) -> dict[str, Any]:
+        rt.refresh_group_catalog()
         items = rt.db.list_account_groups()
         return {"items": items, "total": len(items)}
 

@@ -92,6 +92,24 @@ class Sub2APIClient:
             )
         return _unwrap_data(payload)
 
+    def list_groups(self) -> list[dict[str, Any]]:
+        """Read the full OpenAI group catalog, including empty destination groups."""
+        data = self._request("GET", "/api/v1/admin/groups/all", operation="list_groups")
+        if not isinstance(data, list):
+            raise Sub2APIError("list_groups", 200, "Sub2API group catalog returned an invalid response")
+        groups = []
+        for item in data:
+            if not isinstance(item, dict):
+                raise Sub2APIError("list_groups", 200, "Sub2API group catalog returned an invalid group")
+            if item.get("platform") != "openai":
+                continue
+            group_id = item.get("id")
+            name = item.get("name")
+            if type(group_id) is not int or group_id <= 0 or not isinstance(name, str) or not name.strip():
+                raise Sub2APIError("list_groups", 200, "Sub2API group catalog returned an invalid group")
+            groups.append({"id": group_id, "name": name.strip()})
+        return groups
+
     def list_accounts(self) -> list[dict[str, Any]]:
         accounts: list[dict[str, Any]] = []
         seen: set[int] = set()
