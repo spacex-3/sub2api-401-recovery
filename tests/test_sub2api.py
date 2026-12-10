@@ -218,3 +218,25 @@ def test_dynamic_upstream_probe_uses_discovered_model_and_parses_sse_401(setting
     assert result.classification.category.value == "401_AUTH_FAILURE"
     assert captured["path"].endswith("/accounts/7/test")
     assert captured["json"] == {"model_id": "gpt-6-luna", "mode": "default"}
+
+
+def test_group_move_stops_if_plan_or_memberships_changed(settings):
+    import pytest
+    from app.sub2api import Sub2APIError
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        assert request.method == "GET"
+        return httpx.Response(200, json={"data": {"id": 7, "group_ids": [18], "credentials": {"plan_type": "plus"}}})
+
+    client = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        for groups, plan in [({19}, "plus"), ({18}, "business")]:
+            with pytest.raises(Sub2APIError, match="已变化"):
+                client.move_account_between_groups(7, source_group_ids={18}, target_group_ids={22},
+                                                   expected_group_ids=groups, expected_plan_type=plan)
+    finally:
+        client.close()
+    assert calls == ["GET", "GET"]

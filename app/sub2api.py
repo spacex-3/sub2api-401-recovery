@@ -253,10 +253,17 @@ class Sub2APIClient:
         *,
         source_group_ids: set[int],
         target_group_ids: set[int],
+        expected_group_ids: set[int] | None = None,
+        expected_plan_type: str | None = None,
     ) -> dict[str, Any]:
         """Replace selected source memberships with targets while preserving all others."""
         account = self.get_account(account_id)
         current_group_ids = _account_group_ids(account)
+        if expected_group_ids is not None and (
+            current_group_ids != expected_group_ids
+            or str((account.get("credentials") or {}).get("plan_type") or "").strip().lower() != expected_plan_type
+        ):
+            raise Sub2APIError("move_account_between_groups", None, "账号分组或套餐已变化，未执行移组")
         desired_group_ids = sorted(
             (current_group_ids - set(source_group_ids)) | set(target_group_ids)
         )

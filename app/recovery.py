@@ -12,6 +12,7 @@ from .browser import PlaywrightOAuthRunner
 from .classifier import Classification, FailureClass, classify_account_snapshot, classify_failure
 from .config import Settings
 from .db import Database
+from .degradation import ProvenanceError, account_origin
 from .mailbox import (
     ImapAccountDisabledReader,
     MailboxError,
@@ -952,19 +953,63 @@ class RecoveryCoordinator:
         self, account_id: int, *, task_id: str | None = None
     ) -> dict[str, Any]:
         memberships = self.db.account_groups_for(account_id)
+        # This route must never turn a bare token_revoked/401 into a ban decision.
+        if (self.db.get_mapping(account_id) or {}).get("status") != "account_disabled":
+            return {"status": "disabled", "message": "账号尚未确认停用，不执行封号移组"}
         policies = [
             group
             for group in memberships
             if group.get("disabled_group_move_enabled")
             and group.get("disabled_group_target_id")
         ]
-        if not policies:
+        degraded_ids = {int(g["group_id"]) for g in memberships} & set(self.settings.degradation_group_ids)
+        if not policies and not degraded_ids:
             return {"status": "disabled", "message": "账号已确认停用，不再自动恢复"}
+        policies = [group for group in policies if int(group["group_id"]) not in degraded_ids]
         source_ids = {int(group["group_id"]) for group in policies}
         target_ids = {int(group["disabled_group_target_id"]) for group in policies}
         groups_by_id = {
             int(group["group_id"]): group for group in self.db.list_account_groups()
         }
+        expected_groups = None
+        expected_plan = None
+        routing_reason = ""
+        try:
+            if degraded_ids or self.settings.disabled_plus_target_group_id:
+                account = self.sub2api.get_account(account_id)
+                if account.get("id") != account_id:
+                    raise ProvenanceError("上游账号身份无法确认，未执行移组")
+                current_groups = set(account.get("group_ids") or [g["id"] for g in account.get("groups", [])])
+                expected_plan = str((account.get("credentials") or {}).get("plan_type") or "").strip().lower()
+                if current_groups != {int(g["group_id"]) for g in memberships}:
+                    raise ProvenanceError("账号分组已变化，等待同步后重试")
+                expected_groups = current_groups
+                if degraded_ids:
+                    origin = account_origin(self.settings, account_id)
+                    if (origin["status"] == "blocked" or origin["current_groups"] != current_groups
+                            or origin["degraded_group"] not in degraded_ids
+                            or origin["plan"].strip().lower() != expected_plan):
+                        raise ProvenanceError("降智迁移记录未确认或账号状态已变化，未执行移组")
+                    source_ids |= degraded_ids
+                    if expected_plan != "plus" or not self.settings.disabled_plus_target_group_id:
+                        original_ids = origin["original_groups"]
+                        if origin["status"] != "ready" or not original_ids:
+                            raise ProvenanceError("缺少可确认的降智前分组，未执行移组")
+                        for group_id in original_ids:
+                            policy = groups_by_id.get(group_id, {})
+                            if not policy.get("disabled_group_move_enabled") or not policy.get("disabled_group_target_id"):
+                                raise ProvenanceError("降智前分组未启用封号移组策略，未执行移组")
+                            target_ids.add(int(policy["disabled_group_target_id"]))
+                        routing_reason = "按降智前分组归档"
+                if expected_plan == "plus" and self.settings.disabled_plus_target_group_id:
+                    target_ids = {self.settings.disabled_plus_target_group_id}
+                    routing_reason = "Plus 套餐优先归档"
+                if not target_ids or not target_ids.issubset(groups_by_id) or target_ids & source_ids:
+                    raise ProvenanceError("封号目标分组无效，未执行移组")
+        except (ProvenanceError, Sub2APIError) as exc:
+            message = str(exc) if isinstance(exc, ProvenanceError) else "账号状态读取失败，未执行移组"
+            self.db.record_event("disabled_account_group_move_failed", message, {"account_id": account_id})
+            return {"status": "failed", "message": message}
         source_names = [
             str(groups_by_id[group_id].get("name") or group_id)
             for group_id in sorted(source_ids)
@@ -976,10 +1021,14 @@ class RecoveryCoordinator:
             if group_id in groups_by_id
         ]
         try:
+            guard = {}
+            if expected_groups is not None:
+                guard = {"expected_group_ids": expected_groups, "expected_plan_type": expected_plan}
             updated = self.sub2api.move_account_between_groups(
                 account_id,
                 source_group_ids=source_ids,
                 target_group_ids=target_ids,
+                **guard,
             )
             remote_groups = updated.get("groups") if isinstance(updated, dict) else None
             if not isinstance(remote_groups, list):
@@ -999,6 +1048,8 @@ class RecoveryCoordinator:
                 "、".join(source_names) or "来源分组",
                 "、".join(target_names) or "目标分组",
             )
+            if routing_reason:
+                message += f"（{routing_reason}）"
             self.db.record_event(
                 "disabled_account_group_moved",
                 "Confirmed disabled account moved to configured group",
@@ -1006,6 +1057,7 @@ class RecoveryCoordinator:
                     "account_id": account_id,
                     "source_group_ids": sorted(source_ids),
                     "target_group_ids": sorted(target_ids),
+                    "routing_reason": routing_reason,
                 },
             )
             if task_id:

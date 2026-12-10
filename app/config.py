@@ -172,6 +172,12 @@ class Settings(BaseSettings):
     sub2api_timeout_seconds: float = 30.0
     sub2api_test_timeout_seconds: float = 90.0
 
+    # Optional read-only provenance bridge; credentials stay in the private environment.
+    degradation_monitor_url: str = ""
+    degradation_monitor_token: str = Field(default="", repr=False)
+    degradation_group_ids: list[int] = Field(default_factory=list)
+    disabled_plus_target_group_id: int = Field(default=0, ge=0)
+
     http_proxy: str = Field(default="", validation_alias="HTTP_PROXY")
     https_proxy: str = Field(default="", validation_alias="HTTPS_PROXY")
     all_proxy: str = Field(default="", validation_alias="ALL_PROXY")

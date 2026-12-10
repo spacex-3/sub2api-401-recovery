@@ -265,3 +265,32 @@ def test_group_catalog_exposes_empty_targets_and_preserves_policy_on_failure(set
         rt.sub2api = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
         client.get("/api/v1/account-groups", headers=headers)
         assert len(calls) == 3
+
+
+def test_monitor_origin_requires_https_auth_and_valid_identity(settings, monkeypatch):
+    from app.degradation import ProvenanceError, account_origin
+    settings.degradation_monitor_url = "https://monitor.test"
+    settings.degradation_monitor_token = "synthetic-monitor-token"
+    response = {"account_id": 41, "current_groups": [18], "original_groups": [19],
+                "degraded_group": 18, "status": "ready", "plan": "plus"}
+    paths = []
+    real_client = httpx.Client
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path == "/api/admin/login":
+            assert request.headers["origin"] == "https://monitor.test"
+            return httpx.Response(200, headers={"set-cookie": "session=synthetic; Secure; Path=/"}, json={"csrf_token": "test"})
+        assert request.headers["cookie"] == "session=synthetic"
+        return httpx.Response(200, json=response)
+
+    monkeypatch.setattr("app.degradation.httpx.Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    assert account_origin(settings, 41)["original_groups"] == {19}
+    response["account_id"] = 42
+    with pytest.raises(ProvenanceError, match="账号不匹配"):
+        account_origin(settings, 41)
+    settings.degradation_monitor_url = "http://monitor.test"
+    before = len(paths)
+    with pytest.raises(ProvenanceError, match="HTTPS"):
+        account_origin(settings, 41)
+    assert len(paths) == before

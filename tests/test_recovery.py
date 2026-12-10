@@ -1857,3 +1857,57 @@ def test_completed_oauth_session_applies_credentials_before_status_check(databas
     assert final_task["status"] == "succeeded"
     assert coordinator.sub2api.applied[0][1]["access_token"] == "new-access"
     assert database.get_mapping(11)["status"] == "healthy"
+
+
+@pytest.mark.parametrize("plan,original,status,expected", [
+    ("business", {19}, "ready", {20}),
+    ("business", {15}, "ready", {22}),
+    ("plus", {19}, "ready", {22}),
+    ("plus", set(), "unknown", {22}),
+    ("business", set(), "unknown", None),
+    ("plus", {19}, "blocked", None),
+    ("business", {99}, "ready", None),
+])
+def test_disabled_quarantine_routes_by_origin_with_plus_override(database, settings, monkeypatch, plan, original, status, expected):
+    settings.degradation_group_ids = [18]
+    settings.disabled_plus_target_group_id = 22
+    database.upsert_account_snapshot({"sub2api_account_id": 718, "status": "account_disabled"})
+    database.replace_account_groups(718, [{"id": 18, "name": "quarantine"}, {"id": 72, "name": "keep"}])
+    database.upsert_group_catalog([
+        {"id": 15, "name": "team"}, {"id": 19, "name": "listed team"},
+        {"id": 20, "name": "listed disabled"}, {"id": 22, "name": "team disabled"},
+    ])
+    for source, target in [(15, 22), (19, 20)]:
+        database.update_account_group_policy(source, auto_relogin_enabled=False, scan_interval_seconds=900,
+                                             disabled_group_move_enabled=True, disabled_group_target_id=target)
+    monkeypatch.setattr("app.recovery.account_origin", lambda *_: {
+        "account_id": 718, "current_groups": {18, 72}, "original_groups": original,
+        "degraded_group": 18, "status": status, "plan": plan,
+    })
+
+    class Sub:
+        moves = []
+
+        def get_account(self, account_id):
+            return {"id": account_id, "group_ids": [18, 72], "credentials": {"plan_type": plan}}
+
+        def move_account_between_groups(self, account_id, **kwargs):
+            self.moves.append(kwargs)
+            return {"id": account_id, "group_ids": [*kwargs["target_group_ids"], 72]}
+
+    sub = Sub()
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub, FakeOAuth(), settings))
+    result = coordinator._move_confirmed_disabled_account(718)
+    if expected is None:
+        assert result["status"] == "failed"
+        assert sub.moves == []
+    else:
+        assert result["status"] == "moved"
+        assert sub.moves == [{"source_group_ids": {18}, "target_group_ids": expected,
+                              "expected_group_ids": {18, 72}, "expected_plan_type": plan}]
+        assert {g["group_id"] for g in database.account_groups_for(718)} == expected | {72}
+    # Ordinary 401 accounts must never enter this terminal-account path.
+    database.update_account_state(718, status="auth_failed")
+    before = len(sub.moves)
+    assert coordinator._move_confirmed_disabled_account(718)["status"] == "disabled"
+    assert len(sub.moves) == before
