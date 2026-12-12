@@ -41,6 +41,11 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=500)
 
 
+class ProbeCredentialCheckRequest(BaseModel):
+    evidence_id: str = Field(pattern=r"^round_[a-f0-9]{1,64}$")
+    expected_group_ids: list[int] = Field(min_length=1, max_length=50)
+
+
 class ReauthorizeRequest(BaseModel):
     launch_browser: bool = False
     session_id: str = ""
@@ -652,6 +657,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rt.db.record_event("scan_requested", "Manual account scan requested", {"source": "dashboard"})
         background.add_task(_safe_scan, rt.coordinator)
         return {"status": "queued"}
+
+    @app.post("/api/v1/accounts/{account_id}/credential-check")
+    def probe_credential_check(
+        account_id: int,
+        payload: ProbeCredentialCheckRequest,
+        request: Request,
+        rt: AppRuntime = Depends(runtime),
+        _: SessionToken = Depends(auth_required),
+    ) -> dict[str, Any]:
+        # This service-to-service mutation accepts a bearer session, never ambient cookies.
+        if not request.headers.get("Authorization", "").lower().startswith("bearer "):
+            raise HTTPException(status_code=403, detail="bearer session required")
+        if account_id <= 0 or any(group_id <= 0 for group_id in payload.expected_group_ids):
+            raise HTTPException(status_code=422, detail="invalid account or group ID")
+        return rt.coordinator.check_probe_credentials(
+            account_id, payload.evidence_id, set(payload.expected_group_ids)
+        )
 
     @app.post("/api/v1/accounts/{account_id}/recover", status_code=202)
     def recover_account(

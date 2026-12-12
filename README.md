@@ -266,6 +266,30 @@ The worker reads notes for newly discovered accounts during the next account sca
 
 Keep `.env`, `data/`, `backups/`, the evidence directory, and SQLite WAL files out of GitHub and public storage. Database backups require the matching `ENCRYPTION_KEY`.
 
+## Probe-triggered credential checks
+
+A degradation monitor can call authenticated `POST /api/v1/accounts/{id}/credential-check`
+with `{"evidence_id":"round_cafe","expected_group_ids":[15]}`. Use the existing dashboard
+login to obtain a Bearer session; cookie-only requests are rejected. The endpoint checks
+ordinary OpenAI OAuth account identity and exact current groups, requires an enabled
+automatic-relogin policy, and skips accounts with active recovery tasks or terminal state.
+It refreshes usage for one account, under the existing account lock. Completed results are
+cached in the existing event table by account and round, without a schema migration.
+
+An account-level OAuth 401/token error enters the existing material checks and recovery
+queue. A passive/stale quota result is inconclusive unless the latest account snapshot
+confirms an error. This path sends no additional model request. Administrative API 401/403,
+429, network failures and generic service errors do not enqueue recovery or mark an account
+banned. Responses and audit results contain only IDs, bounded status and classification;
+no upstream bodies, credentials or account emails are returned. Recovery success preserves
+memberships; confirmed deactivation retains the configured disabled-account routing.
+
+Deploy this endpoint before upgrading the monitor. After verifying their integration,
+scheduled usage checks can be disabled for groups covered by the monitor, while keeping
+`auto_relogin_enabled` on. Do not disable coverage for groups or plans the monitor skips.
+Keep the recovery worker and normal status scan running. Before rolling back either side,
+re-enable scheduled checks when needed. The existing scheduled checks remain supported.
+
 ## Development
 
 ```bash

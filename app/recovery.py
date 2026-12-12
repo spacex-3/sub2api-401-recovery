@@ -683,6 +683,119 @@ class RecoveryCoordinator:
         finally:
             self._scan_lock.release()
 
+    def check_probe_credentials(
+        self, account_id: int, evidence_id: str, expected_groups: set[int]
+    ) -> dict[str, Any]:
+        """One active quota refresh after a probe failure; never infer a ban from 401."""
+        result: dict[str, Any] = {"account_id": account_id, "status": "busy"}
+        lock = self.db.acquire_account_lock(account_id, ttl_seconds=600)
+        if not lock:
+            return result
+        attempted = False
+        try:
+            cached = self.db.probe_credential_check_result(account_id, evidence_id)
+            if cached:
+                return cached
+            account = self.db.get_mapping(account_id)
+            if not account:
+                return {**result, "status": "unknown_account"}
+            if self.db.active_task_for_account(account_id) or account.get("status") == "recovering":
+                return result
+            if account.get("status") in {"account_disabled", "account_replaced"}:
+                return {**result, "status": "terminal_account"}
+            raw = self.sub2api.get_account(account_id)
+            groups = {int(g["id"]) for g in raw.get("groups") or []}
+            if (raw.get("id") != account_id or raw.get("platform") != "openai"
+                    or raw.get("type") != "oauth" or raw.get("parent_account_id") is not None
+                    or groups != expected_groups):
+                result["status"] = "account_changed"
+                return result
+            self.db.replace_account_groups(account_id, raw.get("groups") or [])
+            if not any(g.get("auto_relogin_enabled") for g in self.db.account_groups_for(account_id)):
+                return {**result, "status": "policy_disabled"}
+            attempted = True
+            response = self.sub2api.query_account_usage_batch([account_id], force=True)
+            if not isinstance(response, dict):
+                result["status"] = "unconfirmed"
+                return result
+            classification = None
+            usage, errors = response.get("usage") or {}, response.get("errors") or {}
+            if not isinstance(usage, dict) or not isinstance(errors, dict):
+                result["status"] = "unconfirmed"
+                return result
+            if _mapping_has_key(errors, account_id):
+                classification = classify_failure(message=_usage_error_message(_mapping_value(errors, account_id)))
+            elif _mapping_has_key(usage, account_id):
+                entry = _mapping_value(usage, account_id)
+                reason = _usage_refresh_error(entry)
+                # A passive quota record is not evidence of valid credentials. The
+                # refresh can mask its 401 behind quota_refresh_failed, so also read
+                # the latest account error, without making another model request.
+                if not isinstance(entry, dict):
+                    result["status"] = "unconfirmed"
+                    return result
+                if entry.get("source") != "active":
+                    observation = self.sub2api.get_account(account_id)
+                    classification = classify_account_snapshot(observation)
+                    if classification is None:
+                        result["status"] = "unconfirmed"
+                        return result
+                elif reason:
+                    classification = classify_failure(message=reason)
+            else:
+                result["status"] = "unconfirmed"
+                return result
+            # Another process may have queued recovery or changed terminal state meanwhile.
+            current = self.db.get_mapping(account_id) or {}
+            if self.db.active_task_for_account(account_id) or current.get("status") in {"recovering", "account_disabled", "account_replaced"}:
+                return result
+            latest = self.sub2api.get_account(account_id)
+            if (latest.get("id") != account_id or latest.get("platform") != "openai"
+                    or latest.get("type") != "oauth" or latest.get("parent_account_id") is not None
+                    or {int(g["id"]) for g in latest.get("groups") or []} != expected_groups):
+                result["status"] = "account_changed"
+                return result
+            if not any(g.get("auto_relogin_enabled") for g in self.db.account_groups_for(account_id)):
+                result["status"] = "policy_disabled"
+                return result
+            if classification is None:
+                result["status"] = "healthy"
+                # Preserve a material/challenge block; a successful quota read doesn't fix it.
+                if current.get("status") != "automation_blocked":
+                    self.db.update_account_state(account_id, status="healthy", failure_class=None,
+                                                 failure_reason=None, mark_test=True)
+            elif classification.category == FailureClass.AUTH_FAILURE:
+                # Clear an older rate-limit label only after this new account-level 401.
+                if current.get("failure_class") == FailureClass.RATE_LIMIT.value:
+                    self.db.update_account_state(account_id, status=current["status"],
+                                                 failure_class=classification.category.value,
+                                                 failure_reason=classification.reason)
+                detail = self._recover_usage_auth_failure(
+                    account_id, current, classification, trigger="degradation-credential-check"
+                )
+                result["status"] = detail["recovery_status"]
+                result["classification"] = classification.category.value
+            else:
+                result["status"] = "non_auth_error"
+                result["classification"] = classification.category.value
+            return result
+        except Sub2APIError:
+            # Administrative API 401/403, transport failures and upstream bodies never
+            # become an account-auth result or escape into monitor/public notifications.
+            self.db.record_event("probe_credential_check_failed", "Credential check API unavailable",
+                                 {"account_id": account_id, "evidence_id": evidence_id})
+            result["status"] = "check_failed"
+            return result
+        finally:
+            try:
+                if attempted:
+                    self.db.record_event(
+                        "probe_credential_check_completed", "Probe-triggered credential check completed",
+                        {"account_id": account_id, "evidence_id": evidence_id, "result": result},
+                    )
+            finally:
+                self.db.release_account_lock(account_id, lock)
+
     def check_due_group_credentials(self, *, source: str = "worker") -> dict[str, Any]:
         """Refresh Sub2API usage for accounts in groups whose credential check is due."""
         due_groups = self.db.due_credential_check_groups()
@@ -844,60 +957,10 @@ class RecoveryCoordinator:
                         detail["recovery_status"] = "terminal_account"
                         detail["recovery_reason"] = "账号已替换，不再自动恢复"
                         continue
-                    local_credentials = self.db.load_credentials(account_id)
-                    previous_material = self._material_from_credentials(
-                        local_credentials, str(account.get("email") or "")
-                    )
-                    try:
-                        material = self._sync_note_material(account_id, {})
-                    except Sub2APIError as exc:
-                        self.db.record_event(
-                            "account_notes_sync_failed",
-                            "Could not read account note credentials after a usage check failure",
-                            {"account_id": account_id, "reason": safe_error(exc)},
-                        )
-                        material = previous_material
-                    if (
-                        self.settings.automation_require_complete_notes
-                        and not material.ready_for_automation
-                    ):
-                        block_reason = _automation_block_reason(material)
-                        self._block_automation(
-                            account_id,
-                            classification,
-                            block_reason,
-                        )
-                        result["material_blocked"] += 1
-                        detail["recovery_status"] = "material_blocked"
-                        detail["recovery_reason"] = _missing_material_notice(material)
-                        continue
-                    if self._suppress_unchanged_blocked_retry(
-                        account, previous_material, material
-                    ):
-                        detail["recovery_status"] = "automation_blocked"
-                        detail["recovery_reason"] = _recovery_block_notice(
-                            str(account.get("failure_reason") or "自动恢复仍被阻止")
-                        )
-                        continue
-                    task_id, created = self.enqueue_recovery(
-                        account_id,
-                        trigger="automatic-usage-check",
-                        classification=classification,
-                        force=True,
-                    )
-                    result["queued"] += int(created)
-                    detail["recovery_status"] = "queued" if created else "already_queued"
-                    detail["recovery_reason"] = (
-                        "已加入恢复队列" if created else "已有恢复任务正在处理"
-                    )
-                    if created:
-                        self.db.append_log(
-                            task_id,
-                            level="INFO",
-                            stage="usage_check",
-                            message="Usage refresh detected an OAuth authentication failure",
-                            detail={"classification": classification.category.value},
-                        )
+                    recovery_detail = self._recover_usage_auth_failure(account_id, account, classification)
+                    detail.update(recovery_detail)
+                    result["material_blocked"] += int(detail.get("recovery_status") == "material_blocked")
+                    result["queued"] += int(detail.get("recovery_status") == "queued")
             result["details"] = details
             self.db.mark_credential_check_groups_checked(group_ids)
             self.db.record_event(
@@ -910,6 +973,65 @@ class RecoveryCoordinator:
             return result
         finally:
             self._scan_lock.release()
+
+    def _recover_usage_auth_failure(
+        self, account_id: int, account: dict[str, Any], classification: Classification,
+        *, trigger: str = "automatic-usage-check",
+    ) -> dict[str, Any]:
+        detail: dict[str, Any] = {}
+        local_credentials = self.db.load_credentials(account_id)
+        previous_material = self._material_from_credentials(
+            local_credentials, str(account.get("email") or "")
+        )
+        try:
+            material = self._sync_note_material(account_id, {})
+        except Sub2APIError as exc:
+            self.db.record_event(
+                "account_notes_sync_failed",
+                "Could not read account note credentials after a usage check failure",
+                {"account_id": account_id, "reason": safe_error(exc)},
+            )
+            material = previous_material
+        if (
+            self.settings.automation_require_complete_notes
+            and not material.ready_for_automation
+        ):
+            block_reason = _automation_block_reason(material)
+            self._block_automation(
+                account_id,
+                classification,
+                block_reason,
+            )
+            detail["recovery_status"] = "material_blocked"
+            detail["recovery_reason"] = _missing_material_notice(material)
+            return detail
+        if self._suppress_unchanged_blocked_retry(
+            account, previous_material, material
+        ):
+            detail["recovery_status"] = "automation_blocked"
+            detail["recovery_reason"] = _recovery_block_notice(
+                str(account.get("failure_reason") or "自动恢复仍被阻止")
+            )
+            return detail
+        task_id, created = self.enqueue_recovery(
+            account_id,
+            trigger=trigger,
+            classification=classification,
+            force=True,
+        )
+        detail["recovery_status"] = "queued" if created else "already_queued"
+        detail["recovery_reason"] = (
+            "已加入恢复队列" if created else "已有恢复任务正在处理"
+        )
+        if created:
+            self.db.append_log(
+                task_id,
+                level="INFO",
+                stage="usage_check",
+                message="Usage refresh detected an OAuth authentication failure",
+                detail={"classification": classification.category.value},
+            )
+        return detail
 
     def _confirm_usage_refresh_with_model(
         self, account_id: int

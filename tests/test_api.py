@@ -544,3 +544,31 @@ def test_dashboard_setting_profiles_can_switch_complete_configs(settings):
         )
         assert deleted.status_code == 200
         assert deleted.json()["profiles"] == []
+
+
+def test_probe_credential_check_requires_bearer_and_valid_scope(settings, monkeypatch):
+    with TestClient(create_app(settings)) as client:
+        called = []
+        def check(account_id, evidence, groups):
+            called.append((account_id, evidence, groups))
+            return {"account_id": account_id, "status": "healthy"}
+        monkeypatch.setattr(client.app.state.runtime.coordinator, "check_probe_credentials", check)
+        path = "/api/v1/accounts/71/credential-check"
+        body = {"evidence_id": "round_cafe", "expected_group_ids": [15]}
+        assert client.post(path, json=body).status_code == 401
+        token = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"}).json()["access_token"]
+        client.cookies.set("recovery_session", token)
+        assert client.post(path, json=body).status_code == 403
+        assert client.post(path, json=body, headers={"Authorization": "Bearer invalid"}).status_code == 401
+        headers = {"Authorization": f"Bearer {token}"}
+        for invalid in [
+            {**body, "evidence_id": "arbitrary-secret"},
+            {**body, "expected_group_ids": []},
+            {**body, "expected_group_ids": [-1]},
+        ]:
+            assert client.post(path, json=invalid, headers=headers).status_code == 422
+        assert called == []
+        response = client.post(path, json=body, headers=headers)
+        assert response.status_code == 200
+        assert response.json() == {"account_id": 71, "status": "healthy"}
+        assert called == [(71, "round_cafe", {15})]

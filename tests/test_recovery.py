@@ -1911,3 +1911,130 @@ def test_disabled_quarantine_routes_by_origin_with_plus_override(database, setti
     before = len(sub.moves)
     assert coordinator._move_confirmed_disabled_account(718)["status"] == "disabled"
     assert len(sub.moves) == before
+
+
+class ProbeUsageSub2API(UsageCheckSub2API):
+    def __init__(self, response):
+        super().__init__(response)
+        self.groups = [{"id": 15, "name": "team"}]
+        self.after_check = None
+        self.account_error = ""
+        self.read_error_after_check = False
+
+    def get_account(self, account_id):
+        if self.read_error_after_check and self.usage_calls:
+            raise Sub2APIError("get_account", 401, "private-admin-token")
+        return {"id": account_id, "platform": "openai", "type": "oauth",
+                "status": "active", "error_message": self.account_error,
+                "groups": self.groups, "notes": ""}
+
+    def query_account_usage_batch(self, account_ids, *, force=True):
+        result = super().query_account_usage_batch(account_ids, force=force)
+        if self.after_check:
+            self.after_check()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+@pytest.mark.parametrize("response,expected,classification", [
+    ({"usage": {"71": {"source": "active"}}}, "healthy", None),
+    ({"errors": {"71": {"status": 401, "message": "token_revoked"}}}, "queued", "401_AUTH_FAILURE"),
+    ({"errors": {"71": {"status": 429, "message": "usage limit"}}}, "non_auth_error", "429_RATE_LIMIT"),
+    ({"errors": {"71": "API returned 500"}}, "non_auth_error", "UNKNOWN"),
+    ({"errors": {"71": "network timeout"}}, "non_auth_error", "NETWORK_ERROR"),
+    ({"errors": {"71": "API returned 403: permission denied"}}, "non_auth_error", "403_PERMISSION"),
+    ({"usage": {"71": {"source": "passive", "error": "refresh failed"}}}, "unconfirmed", None),
+    ({"usage": {"71": []}}, "unconfirmed", None),
+    ({"usage": [71]}, "unconfirmed", None),
+    ({}, "unconfirmed", None),
+    (Sub2APIError("usage_batch", 401, "private-admin-credential"), "check_failed", None),
+])
+def test_probe_credential_check_confirms_account_auth_once(database, settings, response, expected, classification):
+    database.upsert_account_snapshot({"sub2api_account_id": 71, "status": "healthy"})
+    database.save_credentials(71, {"email": "probe@example.invalid", "openai_password": "test-only"})
+    database.replace_account_groups(71, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(15, auto_relogin_enabled=True, scan_interval_seconds=86400,
+                                         credential_check_enabled=False)
+    sub2api = ProbeUsageSub2API(response)
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
+    result = coordinator.check_probe_credentials(71, "round_aa", {15})
+    assert result == {"account_id": 71, "status": expected, **({"classification": classification} if classification else {})}
+    assert coordinator.check_probe_credentials(71, "round_aa", {15}) == result
+    assert sub2api.usage_calls == [([71], True)]
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == (1 if expected == "queued" else 0)
+    if tasks:
+        assert tasks[0]["trigger"] == "degradation-credential-check"
+    assert database.get_mapping(71)["status"] != "account_disabled"
+    assert [g["group_id"] for g in database.account_groups_for(71)] == [15]
+    assert database.probe_credential_check_result(71, "round_aa") == result
+    assert "private-admin-credential" not in str(result)
+
+
+@pytest.mark.parametrize("guard,expected", [
+    ("task", "busy"), ("lock", "busy"), ("recovering", "busy"),
+    ("account_disabled", "terminal_account"), ("account_replaced", "terminal_account"),
+    ("policy", "policy_disabled"), ("groups", "account_changed"),
+    ("unknown", "unknown_account"),
+])
+def test_probe_credential_check_skips_unsafe_accounts(database, settings, guard, expected):
+    if guard != "unknown":
+        database.upsert_account_snapshot({"sub2api_account_id": 71, "status": "healthy"})
+    if guard != "unknown":
+        database.replace_account_groups(71, [{"id": 15, "name": "team"}])
+        database.update_account_group_policy(15, auto_relogin_enabled=guard != "policy", scan_interval_seconds=86400)
+    if guard == "task":
+        database.create_task(71, trigger="existing")
+    if guard == "lock":
+        database.acquire_account_lock(71, ttl_seconds=600)
+    if guard in {"recovering", "account_disabled", "account_replaced"}:
+        database.update_account_state(71, status=guard)
+    sub2api = ProbeUsageSub2API({"errors": {"71": "401 token_revoked"}})
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
+    result = coordinator.check_probe_credentials(71, "round_ab", {19} if guard == "groups" else {15})
+    assert result["status"] == expected
+    assert sub2api.usage_calls == []
+    assert len(database.list_tasks(limit=10)) == (1 if guard == "task" else 0)
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("rate_limit_then_401", "queued"), ("missing_material", "material_blocked"),
+    ("group_changed", "account_changed"), ("queued_during_check", "busy"),
+])
+def test_probe_credential_check_revalidates_state_and_material(database, settings, scenario, expected):
+    database.upsert_account_snapshot({"sub2api_account_id": 71, "status": "auth_failed"})
+    database.replace_account_groups(71, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(15, auto_relogin_enabled=True, scan_interval_seconds=86400)
+    if scenario != "missing_material":
+        database.save_credentials(71, {"email": "probe@example.invalid", "openai_password": "test-only"})
+    if scenario == "rate_limit_then_401":
+        database.update_account_state(71, status="rate_limited", failure_class="429_RATE_LIMIT")
+    sub2api = ProbeUsageSub2API({"errors": {"71": "401 token_revoked"}})
+    if scenario == "group_changed":
+        sub2api.after_check = lambda: setattr(sub2api, "groups", [{"id": 20, "name": "other"}])
+    if scenario == "queued_during_check":
+        sub2api.after_check = lambda: database.create_task(71, trigger="existing")
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
+    assert coordinator.check_probe_credentials(71, "round_ac", {15})["status"] == expected
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == (1 if scenario in {"rate_limit_then_401", "queued_during_check"} else 0)
+    assert database.acquire_account_lock(71, ttl_seconds=60)  # released on every return path
+
+
+@pytest.mark.parametrize("admin_failure", [False, True])
+def test_probe_credential_check_handles_masked_refresh_401_without_model(database, settings, admin_failure):
+    database.upsert_account_snapshot({"sub2api_account_id": 71, "status": "auth_failed"})
+    database.replace_account_groups(71, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(15, auto_relogin_enabled=True, scan_interval_seconds=86400)
+    database.save_credentials(71, {"email": "probe@example.invalid", "openai_password": "test-only"})
+    sub2api = ProbeUsageSub2API({"usage": {"71": {"source": "passive", "error_code": "quota_refresh_failed"}}})
+    sub2api.account_error = "401 token_revoked"
+    sub2api.read_error_after_check = admin_failure
+    def no_model(*args):
+        pytest.fail("Credential review must not send another model request")
+    sub2api.probe_account_with_model = no_model
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
+    expected = "check_failed" if admin_failure else "queued"
+    assert coordinator.check_probe_credentials(71, "round_ad", {15})["status"] == expected
+    assert len(database.list_tasks(limit=10)) == (0 if admin_failure else 1)

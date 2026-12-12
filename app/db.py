@@ -976,6 +976,25 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def active_task_for_account(self, account_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM recovery_tasks WHERE sub2api_account_id=? "
+                "AND status IN ('queued', 'running', 'manual_required') ORDER BY created_at DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def probe_credential_check_result(self, account_id: int, evidence_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT detail_json FROM app_events WHERE event_type='probe_credential_check_completed' "
+                "AND json_extract(detail_json, '$.account_id')=? "
+                "AND json_extract(detail_json, '$.evidence_id')=? ORDER BY id DESC LIMIT 1",
+                (account_id, evidence_id),
+            ).fetchone()
+        return json.loads(row[0])["result"] if row else None
+
     def latest_account_disabled_task(self, account_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
