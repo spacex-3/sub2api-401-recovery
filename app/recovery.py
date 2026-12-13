@@ -686,7 +686,7 @@ class RecoveryCoordinator:
     def check_probe_credentials(
         self, account_id: int, evidence_id: str, expected_groups: set[int]
     ) -> dict[str, Any]:
-        """One active quota refresh after a probe failure; never infer a ban from 401."""
+        """Refresh quota, then test the account if inconclusive; never infer a ban from 401."""
         result: dict[str, Any] = {"account_id": account_id, "status": "busy"}
         lock = self.db.acquire_account_lock(account_id, ttl_seconds=600)
         if not lock:
@@ -719,6 +719,7 @@ class RecoveryCoordinator:
                 result["status"] = "unconfirmed"
                 return result
             classification = None
+            needs_model = True
             usage, errors = response.get("usage") or {}, response.get("errors") or {}
             if not isinstance(usage, dict) or not isinstance(errors, dict):
                 result["status"] = "unconfirmed"
@@ -730,21 +731,20 @@ class RecoveryCoordinator:
                 reason = _usage_refresh_error(entry)
                 # A passive quota record is not evidence of valid credentials. The
                 # refresh can mask its 401 behind quota_refresh_failed, so also read
-                # the latest account error, without making another model request.
+                # the latest account error before deciding whether a model test is needed.
                 if not isinstance(entry, dict):
-                    result["status"] = "unconfirmed"
-                    return result
-                if entry.get("source") != "active":
+                    pass  # A missing quota result still permits an account connection test.
+                elif entry.get("source") != "active":
                     observation = self.sub2api.get_account(account_id)
                     classification = classify_account_snapshot(observation)
-                    if classification is None:
-                        result["status"] = "unconfirmed"
-                        return result
                 elif reason:
                     classification = classify_failure(message=reason)
-            else:
-                result["status"] = "unconfirmed"
-                return result
+                else:
+                    needs_model = False
+            if classification and classification.category not in {
+                FailureClass.UNKNOWN, FailureClass.NETWORK, FailureClass.PERMISSION,
+            }:
+                needs_model = False
             # Another process may have queued recovery or changed terminal state meanwhile.
             current = self.db.get_mapping(account_id) or {}
             if self.db.active_task_for_account(account_id) or current.get("status") in {"recovering", "account_disabled", "account_replaced"}:
@@ -758,6 +758,34 @@ class RecoveryCoordinator:
             if not any(g.get("auto_relogin_enabled") for g in self.db.account_groups_for(account_id)):
                 result["status"] = "policy_disabled"
                 return result
+            if needs_model:
+                model_probe, model_id = self._confirm_usage_refresh_with_model(account_id)
+                if model_probe.admin_error:
+                    result["status"] = "check_failed"
+                    return result
+                if not model_id:
+                    result["status"] = "unconfirmed"
+                    return result
+                classification = None if model_probe.success else (
+                    model_probe.classification or classify_failure(
+                        http_status=model_probe.status_code, message=model_probe.reason,
+                    )
+                )
+                # A connection test can take time: recheck scope and recovery before acting.
+                current = self.db.get_mapping(account_id) or {}
+                if self.db.active_task_for_account(account_id) or current.get("status") in {
+                    "recovering", "account_disabled", "account_replaced",
+                }:
+                    return result
+                latest = self.sub2api.get_account(account_id)
+                if (latest.get("id") != account_id or latest.get("platform") != "openai"
+                        or latest.get("type") != "oauth" or latest.get("parent_account_id") is not None
+                        or {int(g["id"]) for g in latest.get("groups") or []} != expected_groups):
+                    result["status"] = "account_changed"
+                    return result
+                if not any(g.get("auto_relogin_enabled") for g in self.db.account_groups_for(account_id)):
+                    result["status"] = "policy_disabled"
+                    return result
             if classification is None:
                 result["status"] = "healthy"
                 # Preserve a material/challenge block; a successful quota read doesn't fix it.
@@ -1045,7 +1073,8 @@ class RecoveryCoordinator:
                 False,
                 exc.status_code,
                 safe_error(exc),
-                exc.classification,
+                classify_failure(message="Sub2API model discovery API unavailable"),
+                admin_error=True,
             )
             self.db.record_event(
                 "usage_model_confirmation_failed",

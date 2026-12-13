@@ -206,9 +206,12 @@ class Sub2APIClient:
             classification = classify_failure(message=str(exc))
             return AccountTestResult(False, None, safe_error(exc), classification)
         if response.status_code >= 400:
-            message = _payload_message(_decode_response(response)) or response.reason_phrase or "account probe failed"
-            classification = classify_failure(http_status=response.status_code, message=message)
-            return AccountTestResult(False, response.status_code, safe_error(message), classification)
+            # Account-level failures arrive inside SSE. An outer HTTP failure belongs
+            # to the admin API and must never authorize an account OAuth recovery.
+            message = "Sub2API account test API unavailable"
+            classification = classify_failure(message=message)
+            return AccountTestResult(False, response.status_code, message, classification,
+                                     admin_error=True)
 
         events = _decode_sse_events(response.text)
         error_event = next((event for event in reversed(events) if event.get("type") == "error"), None)
@@ -373,6 +376,7 @@ class AccountTestResult:
     reason: str
     classification: Classification | None
     body: str = ""
+    admin_error: bool = False
 
 
 def _decode_response(response: httpx.Response) -> Any:

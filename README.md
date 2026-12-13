@@ -277,10 +277,14 @@ It refreshes usage for one account, under the existing account lock. Completed r
 cached in the existing event table by account and round, without a schema migration.
 
 An account-level OAuth 401/token error enters the existing material checks and recovery
-queue. A passive/stale quota result is inconclusive unless the latest account snapshot
-confirms an error. This path sends no additional model request. Administrative API 401/403,
+queue. If quota is missing, stale, or fails ambiguously and the account snapshot does not
+confirm an error, one real connection test uses a dynamically discovered text model.
+Only an account-level authentication failure from that test enters recovery; an outer
+administrative API 401/403 is a failed check, not an account failure. A successful test
+confirms credentials but does not prove the subscription plan or restore group membership.
 429, network failures and generic service errors do not enqueue recovery or mark an account
-banned. Responses and audit results contain only IDs, bounded status and classification;
+banned. Results are deduplicated per account/round, and scope is checked again after testing.
+Responses and audit results contain only IDs, bounded status and classification;
 no upstream bodies, credentials or account emails are returned. Recovery success preserves
 memberships; confirmed deactivation retains the configured disabled-account routing.
 

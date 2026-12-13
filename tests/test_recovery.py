@@ -1941,13 +1941,13 @@ class ProbeUsageSub2API(UsageCheckSub2API):
     ({"usage": {"71": {"source": "active"}}}, "healthy", None),
     ({"errors": {"71": {"status": 401, "message": "token_revoked"}}}, "queued", "401_AUTH_FAILURE"),
     ({"errors": {"71": {"status": 429, "message": "usage limit"}}}, "non_auth_error", "429_RATE_LIMIT"),
-    ({"errors": {"71": "API returned 500"}}, "non_auth_error", "UNKNOWN"),
-    ({"errors": {"71": "network timeout"}}, "non_auth_error", "NETWORK_ERROR"),
-    ({"errors": {"71": "API returned 403: permission denied"}}, "non_auth_error", "403_PERMISSION"),
-    ({"usage": {"71": {"source": "passive", "error": "refresh failed"}}}, "unconfirmed", None),
-    ({"usage": {"71": []}}, "unconfirmed", None),
+    ({"errors": {"71": "API returned 500"}}, "healthy", None),
+    ({"errors": {"71": "network timeout"}}, "healthy", None),
+    ({"errors": {"71": "API returned 403: permission denied"}}, "healthy", None),
+    ({"usage": {"71": {"source": "passive", "error": "refresh failed"}}}, "healthy", None),
+    ({"usage": {"71": []}}, "healthy", None),
     ({"usage": [71]}, "unconfirmed", None),
-    ({}, "unconfirmed", None),
+    ({}, "healthy", None),
     (Sub2APIError("usage_batch", 401, "private-admin-credential"), "check_failed", None),
 ])
 def test_probe_credential_check_confirms_account_auth_once(database, settings, response, expected, classification):
@@ -2038,3 +2038,86 @@ def test_probe_credential_check_handles_masked_refresh_401_without_model(databas
     expected = "check_failed" if admin_failure else "queued"
     assert coordinator.check_probe_credentials(71, "round_ad", {15})["status"] == expected
     assert len(database.list_tasks(limit=10)) == (0 if admin_failure else 1)
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("sse_401", "queued"), ("sse_success", "healthy"),
+    ("sse_429", "non_auth_error"), ("sse_503", "non_auth_error"),
+    ("network", "non_auth_error"), ("incomplete", "non_auth_error"),
+    ("admin_401", "check_failed"), ("admin_403", "check_failed"),
+    ("models_admin_401", "check_failed"), ("no_models", "unconfirmed"),
+    ("missing_quota", "queued"), ("active_quota_error", "queued"),
+    ("groups_changed", "account_changed"), ("queued_during_test", "busy"),
+    ("policy_disabled", "policy_disabled"), ("terminal_during_test", "busy"),
+])
+def test_probe_quota_fallback_uses_real_connection_contract(database, settings, scenario, expected):
+    import httpx
+    from app.sub2api import Sub2APIClient
+
+    database.upsert_account_snapshot({"sub2api_account_id": 71, "status": "healthy"})
+    database.save_credentials(71, {"email": "probe@example.invalid", "openai_password": "test-only"})
+    database.replace_account_groups(71, [{"id": 15, "name": "team"}])
+    database.update_account_group_policy(15, auto_relogin_enabled=True, scan_interval_seconds=86400)
+    calls = []
+    tested = False
+
+    def handler(request):
+        nonlocal tested
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/usage/batch"):
+            source = "active" if scenario == "active_quota_error" else "passive"
+            data = {} if scenario == "missing_quota" else {
+                "usage": {"71": {"source": source, "error_code": "quota_refresh_failed"}},
+            }
+        elif path.endswith("/models"):
+            if scenario == "models_admin_401":
+                return httpx.Response(401, json={"message": "private-admin-credential"})
+            data = [] if scenario == "no_models" else [{"id": "gpt-text-test"}]
+        elif path.endswith("/test"):
+            tested = True
+            if scenario in {"admin_401", "admin_403"}:
+                return httpx.Response(int(scenario[-3:]), json={"message": "private-admin-credential"})
+            if scenario == "network":
+                raise httpx.ReadTimeout("upstream test timeout", request=request)
+            if scenario == "queued_during_test":
+                database.create_task(71, trigger="other-process")
+            if scenario == "policy_disabled":
+                database.update_account_group_policy(15, auto_relogin_enabled=False, scan_interval_seconds=86400)
+            if scenario == "terminal_during_test":
+                database.update_account_state(71, status="account_disabled")
+            body = 'data: {"type":"error","error":"API returned 401: token_revoked"}\n\n'
+            if scenario == "sse_success":
+                body = 'data: {"type":"test_complete","success":true}\n\n'
+            elif scenario == "sse_429":
+                body = 'data: {"type":"error","error":"API returned 429: usage limit"}\n\n'
+            elif scenario == "sse_503":
+                body = 'data: {"type":"error","error":"API returned 503: overloaded"}\n\n'
+            elif scenario == "incomplete":
+                body = 'data: {"type":"test_start"}\n\n'
+            return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        else:
+            assert path.endswith("/accounts/71")
+            groups = [{"id": 19}] if tested and scenario == "groups_changed" else [{"id": 15}]
+            data = {"id": 71, "platform": "openai", "type": "oauth", "status": "active", "groups": groups}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    sub2api = Sub2APIClient(settings, transport=httpx.MockTransport(handler))
+    coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
+    try:
+        result = coordinator.check_probe_credentials(71, "round_ae", {15})
+        assert result["status"] == expected
+        assert coordinator.check_probe_credentials(71, "round_ae", {15}) == result
+    finally:
+        sub2api.close()
+    assert sum(p.endswith("/usage/batch") for p in calls) == 1
+    assert sum(p.endswith("/test") for p in calls) == (0 if scenario in {"models_admin_401", "no_models"} else 1)
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == (1 if expected == "queued" or scenario == "queued_during_test" else 0)
+    if expected == "queued":
+        assert tasks[0]["trigger"] == "degradation-credential-check"
+        assert result["classification"] == "401_AUTH_FAILURE"
+    assert database.get_mapping(71)["status"] != "account_disabled" or scenario == "terminal_during_test"
+    assert database.acquire_account_lock(71, ttl_seconds=60)
+    assert "private-admin-credential" not in str(result)
+    assert "token_revoked" not in str(result)
