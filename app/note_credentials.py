@@ -12,10 +12,21 @@ class NoteCredentials:
     email_password: str = ""
     openai_password: str = ""
     totp_secret: str = ""
+    mailbox_url: str = ""
+    mailbox_key: str = ""
+
+    @property
+    def mailbox_api_configured(self) -> bool:
+        return bool(self.mailbox_url and self.mailbox_key)
 
     @property
     def complete(self) -> bool:
-        return all((self.email, self.email_password, self.openai_password, self.totp_secret))
+        return bool(
+            self.email
+            and (self.email_password or self.mailbox_api_configured)
+            and self.openai_password
+            and self.totp_secret
+        )
 
     @property
     def ready_for_automation(self) -> bool:
@@ -24,17 +35,31 @@ class NoteCredentials:
 
     @property
     def configured_count(self) -> int:
-        return sum(bool(value) for value in (self.email, self.email_password, self.openai_password, self.totp_secret))
+        return sum(
+            (
+                bool(self.email),
+                bool(self.email_password or self.mailbox_api_configured),
+                bool(self.openai_password),
+                bool(self.totp_secret),
+            )
+        )
 
     @property
     def missing_fields(self) -> tuple[str, ...]:
         labels = {
             "email": "登录邮箱",
-            "email_password": "邮箱密码",
+            "email_password": "邮箱密码或取件接口",
             "openai_password": "OpenAI 密码",
             "totp_secret": "2FA 密钥",
         }
-        return tuple(label for field, label in labels.items() if not getattr(self, field))
+        missing = []
+        for field, label in labels.items():
+            if field == "email_password":
+                if not (self.email_password or self.mailbox_api_configured):
+                    missing.append(label)
+            elif not getattr(self, field):
+                missing.append(label)
+        return tuple(missing)
 
     @property
     def missing_required_fields(self) -> tuple[str, ...]:
@@ -49,12 +74,22 @@ class NoteCredentials:
                 "email_password": self.email_password,
                 "openai_password": self.openai_password,
                 "totp_secret": self.totp_secret,
+                "mailbox_url": self.mailbox_url,
+                "mailbox_key": self.mailbox_key,
             }.items()
             if value
         }
 
 
 _LABELS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "mailbox_url",
+        ("取件网址", "取件URL", "mailbox url", "mailbox api url"),
+    ),
+    (
+        "mailbox_key",
+        ("取件密钥", "mailbox key", "mailbox api key"),
+    ),
     (
         "email_password",
         (
@@ -152,6 +187,8 @@ def parse_account_notes(notes: Any, *, fallback_email: str = "") -> NoteCredenti
         email_password=values.get("email_password", ""),
         openai_password=values.get("openai_password", ""),
         totp_secret=values.get("totp_secret", ""),
+        mailbox_url=values.get("mailbox_url", ""),
+        mailbox_key=values.get("mailbox_key", ""),
     )
 
 
@@ -193,6 +230,10 @@ def _json_field(key: str, context: str) -> str:
         return "email"
     if key in {"emailpassword", "mailpassword", "邮箱密码"}:
         return "email_password"
+    if key in {"mailboxurl", "mailboxapiurl", "取件网址", "取件url"}:
+        return "mailbox_url"
+    if key in {"mailboxkey", "mailboxapikey", "取件密钥"}:
+        return "mailbox_key"
     if key == "password":
         if context in {"mailbox", "email", "mail", "邮箱"}:
             return "email_password"

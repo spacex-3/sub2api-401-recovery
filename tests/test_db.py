@@ -46,6 +46,24 @@ def test_preimported_material_only_fills_missing_account_material(database):
     assert database.load_credentials(80)["openai_password"] == "manual-password"
 
 
+def test_preimported_mailbox_pickup_material_follows_future_account(database):
+    database.save_imported_account_material(
+        "future@example.com",
+        openai_password="openai-pass",
+        totp_secret="TOTPSECRET",
+        mailbox_url="https://icinbox.example",
+        mailbox_key="pickup-secret",
+    )
+
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 81, "email": "future@example.com", "status": "active"}
+    )
+
+    credentials = database.load_credentials(81)
+    assert credentials["mailbox_url"] == "https://icinbox.example"
+    assert credentials["mailbox_key"] == "pickup-secret"
+
+
 def test_mailbox_pool_survives_account_deletion_and_keeps_password_encrypted(database):
     database.upsert_account_snapshot(
         {"sub2api_account_id": 88, "email": "mailbox@example.com", "status": "active"}

@@ -3,10 +3,14 @@ from __future__ import annotations
 import email
 import email.policy
 import html
+import ipaddress
 import imaplib
+import json
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
@@ -44,6 +48,117 @@ class MailboxEvidence:
     received_at: datetime | None
     excerpt: str
     screenshot: bytes | None = None
+
+
+class MailboxApiCodeReader:
+    """Poll a seller-provided mailbox API without exposing its access key."""
+
+    def __init__(self, settings: Settings, *, opener: Callable[..., Any] | None = None):
+        self.settings = settings
+        self.opener = opener or urllib.request.urlopen
+
+    def wait_for_code(
+        self,
+        email_address: str,
+        mailbox_url: str,
+        mailbox_key: str,
+        *,
+        since: datetime,
+        timeout_seconds: int | None = None,
+    ) -> str:
+        endpoint = self._endpoint(mailbox_url)
+        deadline = time.monotonic() + (timeout_seconds or self.settings.mail_code_timeout_seconds)
+        last_message = ""
+        while time.monotonic() < deadline:
+            payload = json.dumps(
+                {"email": email_address, "key": mailbox_key},
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            request = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0 Sub2API-401-Recovery",
+                    "Origin": self._origin(mailbox_url),
+                    "Referer": mailbox_url.rstrip("/") + "/",
+                },
+                method="POST",
+            )
+            try:
+                response = self.opener(
+                    request,
+                    timeout=min(30, max(5, self.settings.mail_poll_seconds * 2)),
+                )
+                data = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code in {401, 403}:
+                    raise MailboxError(
+                        "mailbox pickup API rejected the email or key",
+                        retryable=False,
+                        code="mailbox_api_rejected",
+                    ) from exc
+                last_message = f"mailbox pickup API returned HTTP {exc.code}"
+            except (OSError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                last_message = f"mailbox pickup API request failed: {safe_error(exc)}"
+            else:
+                status = str(data.get("status") or "") if isinstance(data, dict) else ""
+                if status == "found":
+                    code = str(data.get("code") or "").strip()
+                    mail_time = self._mail_time(data.get("mail_time"))
+                    fresh_enough = mail_time is None or mail_time >= since - timedelta(seconds=60)
+                    if re.fullmatch(r"\d{4,8}", code) and fresh_enough and not data.get("stale"):
+                        return code
+                    last_message = "mailbox pickup API only returned an older or invalid code"
+                elif status == "not_found":
+                    last_message = "no new OpenAI verification code is available yet"
+                else:
+                    message = str(data.get("message") or "mailbox pickup API returned an error")
+                    if any(marker in message.lower() for marker in ("密钥", "key", "unauthorized", "forbidden")):
+                        raise MailboxError(
+                            "mailbox pickup API rejected the email or key",
+                            retryable=False,
+                            code="mailbox_api_rejected",
+                        )
+                    last_message = safe_error(message)
+            time.sleep(max(1, self.settings.mail_poll_seconds))
+        raise MailboxError(last_message or "No new OpenAI verification code arrived before timeout")
+
+    @staticmethod
+    def _endpoint(mailbox_url: str) -> str:
+        parsed = urlparse(str(mailbox_url or "").strip())
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise MailboxError("mailbox pickup URL must be a complete HTTPS URL", retryable=False)
+        hostname = parsed.hostname.strip().lower()
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            address = None
+        if address and not address.is_global:
+            raise MailboxError("mailbox pickup URL cannot target a private address", retryable=False)
+        path = parsed.path.rstrip("/")
+        if path.endswith("/api/code"):
+            return parsed._replace(query="", fragment="").geturl()
+        return parsed._replace(path=path + "/api/code", query="", fragment="").geturl()
+
+    @staticmethod
+    def _origin(mailbox_url: str) -> str:
+        parsed = urlparse(mailbox_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @staticmethod
+    def _mail_time(value: Any) -> datetime | None:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return parsed.astimezone(timezone.utc)
 
 
 class ImapAccountDisabledReader:

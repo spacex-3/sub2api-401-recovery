@@ -19,6 +19,28 @@ def test_parse_account_enrollment_text_accepts_multiple_lines_without_exposing_s
     assert entries[0].openai_password == "secret-one"
 
 
+def test_parse_account_enrollment_text_accepts_mailbox_pickup_api():
+    entries, errors = parse_account_enrollment_text(
+        "owner@example.com----openai-pass----TOTPSECRET"
+        "====owner@example.com----https://icinbox.example----pickup-secret"
+    )
+
+    assert errors == []
+    assert len(entries) == 1
+    assert entries[0].mailbox_url == "https://icinbox.example"
+    assert entries[0].mailbox_key == "pickup-secret"
+
+
+def test_parse_account_enrollment_text_rejects_mismatched_pickup_email():
+    entries, errors = parse_account_enrollment_text(
+        "owner@example.com----openai-pass----TOTPSECRET"
+        "====other@example.com----https://icinbox.example----pickup-secret"
+    )
+
+    assert entries == []
+    assert errors[0].reason == "取件邮箱必须与账号邮箱一致"
+
+
 def test_parse_account_enrollment_text_reports_bad_lines_without_echoing_them():
     entries, errors = parse_account_enrollment_text(
         "missing-fields\ninvalid@example.com--------\nvalid@example.com----password----totp"
@@ -101,6 +123,35 @@ def test_batch_enrollment_api_updates_all_matching_account_ids(settings):
             credentials = runtime.db.load_credentials(account_id)
             assert credentials["openai_password"] == "openai-secret"
             assert credentials["totp_secret"] == "JBSWY3DPEHPK3PXP"
+
+
+def test_batch_enrollment_api_saves_mailbox_pickup_material(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post(
+            "/api/v1/auth/login", json={"username": "admin", "password": "password"}
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        runtime = client.app.state.runtime
+        runtime.db.upsert_account_snapshot(
+            {"sub2api_account_id": 49, "email": "pickup@example.com", "status": "auth_failed"}
+        )
+
+        response = client.post(
+            "/api/v1/account-enrollments/batch",
+            headers=headers,
+            json={
+                "source": (
+                    "pickup@example.com----openai-secret----JBSWY3DPEHPK3PXP"
+                    "====pickup@example.com----https://icinbox.example----pickup-secret"
+                )
+            },
+        )
+
+        assert response.status_code == 202
+        credentials = runtime.db.load_credentials(49)
+        assert credentials["mailbox_url"] == "https://icinbox.example"
+        assert credentials["mailbox_key"] == "pickup-secret"
+        assert "pickup-secret" not in response.text
 
 
 def test_batch_enrollment_api_stores_unmatched_material_until_account_appears(settings):

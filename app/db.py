@@ -69,6 +69,8 @@ class Database:
                         email_password_encrypted TEXT,
                         openai_password_encrypted TEXT,
                         totp_secret_encrypted TEXT,
+                        mailbox_url_encrypted TEXT,
+                        mailbox_key_encrypted TEXT,
                         credentials_encrypted TEXT,
                         status TEXT NOT NULL DEFAULT 'unknown',
                         failure_class TEXT,
@@ -113,6 +115,8 @@ class Database:
                         email TEXT PRIMARY KEY,
                         openai_password_encrypted TEXT NOT NULL,
                         totp_secret_encrypted TEXT,
+                        mailbox_url_encrypted TEXT,
+                        mailbox_key_encrypted TEXT,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     );
@@ -279,6 +283,21 @@ class Database:
                 if "last_upstream_probe_at" not in columns:
                     conn.execute(
                         "ALTER TABLE account_mapping ADD COLUMN last_upstream_probe_at TEXT"
+                    )
+                if "mailbox_url_encrypted" not in columns:
+                    conn.execute("ALTER TABLE account_mapping ADD COLUMN mailbox_url_encrypted TEXT")
+                if "mailbox_key_encrypted" not in columns:
+                    conn.execute("ALTER TABLE account_mapping ADD COLUMN mailbox_key_encrypted TEXT")
+                imported_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(imported_account_materials)")
+                }
+                if "mailbox_url_encrypted" not in imported_columns:
+                    conn.execute(
+                        "ALTER TABLE imported_account_materials ADD COLUMN mailbox_url_encrypted TEXT"
+                    )
+                if "mailbox_key_encrypted" not in imported_columns:
+                    conn.execute(
+                        "ALTER TABLE imported_account_materials ADD COLUMN mailbox_key_encrypted TEXT"
                     )
                 group_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(account_groups)")
@@ -584,7 +603,8 @@ class Database:
             if email:
                 imported = conn.execute(
                     """
-                    SELECT openai_password_encrypted, totp_secret_encrypted
+                    SELECT openai_password_encrypted, totp_secret_encrypted,
+                           mailbox_url_encrypted, mailbox_key_encrypted
                     FROM imported_account_materials WHERE email=?
                     """,
                     (email,),
@@ -599,6 +619,12 @@ class Database:
                             totp_secret_encrypted=COALESCE(
                                 totp_secret_encrypted, ?
                             ),
+                            mailbox_url_encrypted=COALESCE(
+                                mailbox_url_encrypted, ?
+                            ),
+                            mailbox_key_encrypted=COALESCE(
+                                mailbox_key_encrypted, ?
+                            ),
                             materials_checked_at=COALESCE(materials_checked_at, ?),
                             updated_at=?
                         WHERE sub2api_account_id=?
@@ -606,6 +632,8 @@ class Database:
                         (
                             imported["openai_password_encrypted"],
                             imported["totp_secret_encrypted"],
+                            imported["mailbox_url_encrypted"],
+                            imported["mailbox_key_encrypted"],
                             now,
                             now,
                             account_id,
@@ -614,12 +642,20 @@ class Database:
             conn.commit()
 
     def save_imported_account_material(
-        self, email: str, *, openai_password: str, totp_secret: str = ""
+        self,
+        email: str,
+        *,
+        openai_password: str,
+        totp_secret: str = "",
+        mailbox_url: str = "",
+        mailbox_key: str = "",
     ) -> None:
         """Encrypt materials by email for current and future Sub2API account IDs."""
         normalized_email = str(email or "").strip().lower()
         normalized_password = str(openai_password or "").strip()
         normalized_totp = str(totp_secret or "").strip()
+        normalized_mailbox_url = str(mailbox_url or "").strip()
+        normalized_mailbox_key = str(mailbox_key or "").strip()
         if not normalized_email or "@" not in normalized_email:
             raise ValueError("login email is invalid")
         if not normalized_password:
@@ -627,22 +663,44 @@ class Database:
         now = utc_now()
         encrypted_password = self.secret_box.encrypt(normalized_password)
         encrypted_totp = self.secret_box.encrypt(normalized_totp) if normalized_totp else None
+        encrypted_mailbox_url = (
+            self.secret_box.encrypt(normalized_mailbox_url) if normalized_mailbox_url else None
+        )
+        encrypted_mailbox_key = (
+            self.secret_box.encrypt(normalized_mailbox_key) if normalized_mailbox_key else None
+        )
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO imported_account_materials(
                     email, openai_password_encrypted, totp_secret_encrypted,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    mailbox_url_encrypted, mailbox_key_encrypted, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(email) DO UPDATE SET
                     openai_password_encrypted=excluded.openai_password_encrypted,
                     totp_secret_encrypted=COALESCE(
                         excluded.totp_secret_encrypted,
                         imported_account_materials.totp_secret_encrypted
                     ),
+                    mailbox_url_encrypted=COALESCE(
+                        excluded.mailbox_url_encrypted,
+                        imported_account_materials.mailbox_url_encrypted
+                    ),
+                    mailbox_key_encrypted=COALESCE(
+                        excluded.mailbox_key_encrypted,
+                        imported_account_materials.mailbox_key_encrypted
+                    ),
                     updated_at=excluded.updated_at
                 """,
-                (normalized_email, encrypted_password, encrypted_totp, now, now),
+                (
+                    normalized_email,
+                    encrypted_password,
+                    encrypted_totp,
+                    encrypted_mailbox_url,
+                    encrypted_mailbox_key,
+                    now,
+                    now,
+                ),
             )
 
     def replace_account_groups(self, account_id: int, groups: list[dict[str, Any]]) -> None:
@@ -1334,7 +1392,14 @@ class Database:
         if not mapping:
             raise KeyError(f"account mapping not found: {account_id}")
         credentials = self.load_credentials(account_id)
-        for key in ("email", "email_password", "openai_password", "totp_secret"):
+        for key in (
+            "email",
+            "email_password",
+            "openai_password",
+            "totp_secret",
+            "mailbox_url",
+            "mailbox_key",
+        ):
             value = values.get(key)
             if isinstance(value, str) and value.strip():
                 credentials[key] = value.strip()
@@ -1372,6 +1437,8 @@ class Database:
             ("email_password_encrypted", "email_password"),
             ("openai_password_encrypted", "openai_password"),
             ("totp_secret_encrypted", "totp_secret"),
+            ("mailbox_url_encrypted", "mailbox_url"),
+            ("mailbox_key_encrypted", "mailbox_key"),
         ):
             if output_key not in credentials and row.get(encrypted_key):
                 value = self.secret_box.decrypt(row[encrypted_key])

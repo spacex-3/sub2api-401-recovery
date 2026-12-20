@@ -394,6 +394,7 @@ function humanizeLogMessage(log) {
     "Submitting the OpenAI account password": "正在提交 OpenAI 账号密码。",
     "Waiting for the email verification code": "正在等待邮箱验证码。",
     "Reading the verification code from the mailbox": "正在读取邮箱验证码。",
+    "Reading the verification code from the mailbox pickup API": "正在通过取件接口读取邮箱验证码。",
     "IMAP did not return a code; trying Outlook webmail": "IMAP 未返回验证码，正在尝试网页邮箱。",
     "Email verification code received and submitted": "已取得邮箱验证码并提交。",
     "Generating and submitting the authenticator code": "正在生成并提交验证器代码。",
@@ -411,6 +412,7 @@ function humanizeLogMessage(log) {
     "Account note does not contain complete automation credentials": "账号备注缺少自动登录所需信息，自动恢复已暂停。",
     "2FA secret is not configured for this account": "该账号没有配置 2FA 密钥，流程在 2FA 步骤停止。",
     "email mailbox password is not configured for this account": "该账号没有配置邮箱密码，流程在邮箱验证码步骤停止。",
+    "email mailbox password or pickup API is not configured for this account": "该账号没有配置邮箱密码或取件接口，流程在邮箱验证码步骤停止。",
     "Refresh token is not usable; administrator action is required": "刷新令牌不可用，需要重新授权。",
     "Your refresh token has been invalidated. Please try signing in again.": "刷新令牌已失效，需要重新登录 OpenAI。",
   };
@@ -1463,6 +1465,8 @@ function openMaterials(accountId) {
   $("#material-email-password").value = "";
   $("#material-openai-password").value = "";
   $("#material-totp-secret").value = "";
+  $("#material-mailbox-url").value = "";
+  $("#material-mailbox-key").value = "";
   $("#materials-dialog-status").textContent = "";
   $("#materials-dialog").showModal();
 }
@@ -1475,6 +1479,8 @@ async function saveMaterials() {
     email_password: $("#material-email-password").value,
     openai_password: $("#material-openai-password").value,
     totp_secret: $("#material-totp-secret").value,
+    mailbox_url: $("#material-mailbox-url").value.trim(),
+    mailbox_key: $("#material-mailbox-key").value,
   };
   if (!Object.values(values).some((value) => value.trim())) {
     $("#materials-dialog-status").textContent = "至少填写一项材料。";
@@ -1631,6 +1637,8 @@ async function submitAccountEnrollment(event) {
     email_password: $("#enrollment-email-password").value,
     openai_password: $("#enrollment-openai-password").value,
     totp_secret: $("#enrollment-totp-secret").value,
+    mailbox_url: $("#enrollment-mailbox-url").value.trim(),
+    mailbox_key: $("#enrollment-mailbox-key").value,
   };
   try {
     const enrollment = await api("/api/v1/account-enrollments", { method: "POST", body: JSON.stringify(values) });
@@ -1639,6 +1647,8 @@ async function submitAccountEnrollment(event) {
     $("#enrollment-email-password").value = "";
     $("#enrollment-openai-password").value = "";
     $("#enrollment-totp-secret").value = "";
+    $("#enrollment-mailbox-url").value = "";
+    $("#enrollment-mailbox-key").value = "";
     renderAccountEnrollment(enrollment);
     startAccountEnrollmentPolling();
   } catch (error) {

@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 from .config import Settings
-from .mailbox import ImapCodeReader, MailboxError
+from .mailbox import ImapCodeReader, MailboxApiCodeReader, MailboxError
 from .note_credentials import NoteCredentials
 from .redaction import safe_error
 from .totp import TOTPError, totp_code
@@ -467,9 +467,15 @@ class AutomaticOAuthRunner:
                         )
                 elif not email_code_used:
                     otp_kind = "email"
-                    if not material.email_password:
+                    if not material.email_password and not material.mailbox_api_configured:
                         raise AutomaticBrowserError(
-                            "email mailbox password is not configured for this account",
+                            "email mailbox password or pickup API is not configured for this account",
+                            stage="email_code",
+                            retryable=False,
+                        )
+                    if bool(material.mailbox_url) != bool(material.mailbox_key):
+                        raise AutomaticBrowserError(
+                            "mailbox pickup URL and key must both be configured",
                             stage="email_code",
                             retryable=False,
                         )
@@ -630,6 +636,22 @@ class AutomaticOAuthRunner:
         on_stage: Callable[[str, str], None] | None = None,
     ) -> str:
         self._notify(on_stage, "email_code", "Reading the verification code from the mailbox")
+        if material.mailbox_api_configured:
+            self._notify(on_stage, "email_code", "Reading the verification code from the mailbox pickup API")
+            try:
+                return MailboxApiCodeReader(self.settings).wait_for_code(
+                    material.email,
+                    material.mailbox_url,
+                    material.mailbox_key,
+                    since=started_at,
+                    timeout_seconds=self.settings.mail_code_timeout_seconds,
+                )
+            except MailboxError as exc:
+                raise AutomaticBrowserError(
+                    f"mailbox pickup API failed: {exc.reason}",
+                    stage="email_code",
+                    retryable=exc.retryable,
+                ) from exc
         try:
             return self.mail_reader.wait_for_code(
                 material.email,

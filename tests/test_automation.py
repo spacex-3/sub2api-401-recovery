@@ -10,6 +10,7 @@ import pytest
 from app.mailbox import (
     ImapAccountDisabledReader,
     ImapCodeReader,
+    MailboxApiCodeReader,
     MailboxError,
     Netease163WebCodeReader,
     MailboxEvidence,
@@ -51,11 +52,69 @@ def test_partial_material_is_ready_until_an_optional_step_is_reached(settings):
     assert material.ready_for_automation
     assert not material.complete
     assert material.missing_required_fields == ()
-    assert material.missing_fields == ("邮箱密码", "2FA 密钥")
+    assert material.missing_fields == ("邮箱密码或取件接口", "2FA 密钥")
 
     runner = AutomaticOAuthRunner(settings)
     runner._run_once = lambda auth_url, received, **kwargs: "http://localhost:1455/auth/callback?code=x&state=y"
     assert runner.run("https://auth.example.test", material) == "http://localhost:1455/auth/callback?code=x&state=y"
+
+
+def test_mailbox_pickup_api_accepts_only_fresh_code(settings):
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def read(self):
+            import json
+
+            return json.dumps(self.payload).encode()
+
+    responses = iter(
+        [
+            Response(
+                {
+                    "status": "found",
+                    "code": "111111",
+                    "mail_time": "2026-12-20 16:00:00",
+                    "stale": True,
+                }
+            ),
+            Response(
+                {
+                    "status": "found",
+                    "code": "222222",
+                    "mail_time": "2026-12-20 16:20:00",
+                    "stale": False,
+                }
+            ),
+        ]
+    )
+    reader = MailboxApiCodeReader(settings, opener=lambda request, timeout: next(responses))
+    settings.mail_poll_seconds = 0
+
+    code = reader.wait_for_code(
+        "owner@example.com",
+        "https://icinbox.example",
+        "pickup-secret",
+        since=datetime(2026, 12, 20, 8, 19, tzinfo=timezone.utc),
+        timeout_seconds=5,
+    )
+
+    assert code == "222222"
+
+
+def test_mailbox_pickup_api_material_counts_as_complete():
+    material = NoteCredentials(
+        email="owner@example.com",
+        openai_password="gpt-pass",
+        totp_secret="TOTPSECRET",
+        mailbox_url="https://icinbox.example",
+        mailbox_key="pickup-secret",
+    )
+
+    assert material.mailbox_api_configured
+    assert material.complete
+    assert material.configured_count == 4
 
 
 def test_totp_matches_rfc6238_vector():

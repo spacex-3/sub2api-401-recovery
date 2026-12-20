@@ -15,6 +15,7 @@ from .db import Database
 from .degradation import ProvenanceError, account_origin
 from .mailbox import (
     ImapAccountDisabledReader,
+    MailboxApiCodeReader,
     MailboxError,
     Netease163WebCodeReader,
     OutlookWebAccountDisabledReader,
@@ -1436,6 +1437,8 @@ class RecoveryCoordinator:
         email_password: str,
         openai_password: str,
         totp_secret: str = "",
+        mailbox_url: str = "",
+        mailbox_key: str = "",
         name: str = "",
     ) -> dict[str, Any]:
         normalized_email = email.strip().lower()
@@ -1443,6 +1446,10 @@ class RecoveryCoordinator:
             raise ValueError("登录邮箱格式无效")
         if not openai_password.strip():
             raise ValueError("OpenAI 密码不能为空")
+        if bool(mailbox_url.strip()) != bool(mailbox_key.strip()):
+            raise ValueError("取件网址和取件密钥必须同时填写")
+        if mailbox_url.strip():
+            MailboxApiCodeReader._endpoint(mailbox_url)
         pkce = generate_pkce()
         enrollment_id = str(uuid.uuid4())
         display_name = name.strip() or normalized_email
@@ -1459,6 +1466,8 @@ class RecoveryCoordinator:
                     email_password=email_password,
                     openai_password=openai_password,
                     totp_secret=totp_secret,
+                    mailbox_url=mailbox_url,
+                    mailbox_key=mailbox_key,
                 ).as_dict(),
             }
         )
@@ -2115,6 +2124,8 @@ class RecoveryCoordinator:
             email_password=str(credentials.get("email_password") or ""),
             openai_password=str(credentials.get("openai_password") or ""),
             totp_secret=str(credentials.get("totp_secret") or ""),
+            mailbox_url=str(credentials.get("mailbox_url") or ""),
+            mailbox_key=str(credentials.get("mailbox_key") or ""),
         )
 
     @staticmethod
@@ -2949,7 +2960,14 @@ class RecoveryCoordinator:
         if not row:
             raise KeyError(f"account mapping not found: {account_id}")
         normalized: dict[str, str] = {}
-        for key in ("email", "email_password", "openai_password", "totp_secret"):
+        for key in (
+            "email",
+            "email_password",
+            "openai_password",
+            "totp_secret",
+            "mailbox_url",
+            "mailbox_key",
+        ):
             value = values.get(key)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
@@ -2959,6 +2977,16 @@ class RecoveryCoordinator:
             raise ValueError("at least one account material field is required")
         if "email" in normalized and ("@" not in normalized["email"] or len(normalized["email"]) > 320):
             raise ValueError("login email is invalid")
+        mailbox_url = normalized.get("mailbox_url")
+        current_credentials = self.db.load_credentials(account_id)
+        effective_mailbox_url = mailbox_url or str(current_credentials.get("mailbox_url") or "")
+        effective_mailbox_key = normalized.get("mailbox_key") or str(
+            current_credentials.get("mailbox_key") or ""
+        )
+        if bool(effective_mailbox_url) != bool(effective_mailbox_key):
+            raise ValueError("mailbox pickup URL and key must both be configured")
+        if effective_mailbox_url:
+            MailboxApiCodeReader._endpoint(effective_mailbox_url)
         self.db.save_account_material(account_id, normalized)
         self.db.mark_materials_checked(account_id)
         updated = self.db.get_mapping(account_id) or row
@@ -3184,9 +3212,18 @@ def public_account(
         email_password=str(credentials.get("email_password") or ""),
         openai_password=str(credentials.get("openai_password") or ""),
         totp_secret=str(credentials.get("totp_secret") or ""),
+        mailbox_url=str(credentials.get("mailbox_url") or ""),
+        mailbox_key=str(credentials.get("mailbox_key") or ""),
     )
     explicit_material_configured = any(
-        credentials.get(field) for field in ("email_password", "openai_password", "totp_secret")
+        credentials.get(field)
+        for field in (
+            "email_password",
+            "openai_password",
+            "totp_secret",
+            "mailbox_url",
+            "mailbox_key",
+        )
     )
     materials_checked = bool(row.get("materials_checked_at")) or explicit_material_configured
     # Older databases predate materials_checked_at. An automation_blocked state is
@@ -3213,6 +3250,7 @@ def public_account(
         "plan_type": credentials.get("plan_type") or "",
         "automation_ready": material.ready_for_automation,
         "automation_complete": material.complete,
+        "mailbox_api_configured": material.mailbox_api_configured,
         "automation_configured_count": material.configured_count,
         "automation_total": 4,
         "automation_materials_checked": materials_checked,

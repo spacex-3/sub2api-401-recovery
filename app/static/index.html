@@ -123,6 +123,8 @@
           <label>邮箱密码<input id="material-email-password" type="password" autocomplete="new-password" maxlength="1000" placeholder="留空保持已配置值" /></label>
           <label>OpenAI 密码<input id="material-openai-password" type="password" autocomplete="new-password" maxlength="1000" placeholder="留空保持已配置值" /></label>
           <label>2FA 密钥<input id="material-totp-secret" type="password" autocomplete="new-password" maxlength="500" placeholder="留空保持已配置值" /></label>
+          <label>取件网址<input id="material-mailbox-url" type="url" maxlength="1000" placeholder="例如 https://icinbox.plsye.com" /></label>
+          <label>取件密钥<input id="material-mailbox-key" type="password" autocomplete="new-password" maxlength="2000" placeholder="留空保持已配置值" /></label>
         </div>
         <div class="dialog-actions"><button class="button secondary" value="cancel" type="button" id="cancel-materials">取消</button><button class="button primary" value="default" type="submit" id="save-materials">保存材料</button></div>
         <p id="materials-dialog-status" class="muted"></p>
@@ -139,6 +141,8 @@
             <label>OpenAI 密码<input id="enrollment-openai-password" type="password" autocomplete="new-password" maxlength="1000" required /></label>
             <label>邮箱密码（可选）<input id="enrollment-email-password" type="password" autocomplete="new-password" maxlength="1000" /></label>
             <label>2FA 密钥（可选）<input id="enrollment-totp-secret" type="password" autocomplete="new-password" maxlength="500" /></label>
+            <label>取件网址（可选）<input id="enrollment-mailbox-url" type="url" maxlength="1000" /></label>
+            <label>取件密钥（可选）<input id="enrollment-mailbox-key" type="password" autocomplete="new-password" maxlength="2000" /></label>
           </div>
         </div>
         <section id="enrollment-progress" class="enrollment-progress hidden" aria-live="polite">
@@ -154,7 +158,7 @@
       <form method="dialog" class="dialog-panel compact" id="batch-enrollment-form">
         <div class="dialog-heading"><h3>批量导入已有账号材料</h3><button class="icon-button" type="button" id="close-batch-enrollment" aria-label="关闭">×</button></div>
         <label>本地 TXT<input id="batch-enrollment-file" type="file" accept=".txt,text/plain" /></label>
-        <label>账号----密码----2FA<textarea id="batch-enrollment-source" rows="8" spellcheck="false" placeholder="账号----密码----2FA"></textarea></label>
+        <label>账号----密码----2FA（可追加 ====账号----取件网址----取件密钥）<textarea id="batch-enrollment-source" rows="8" spellcheck="false" placeholder="账号----密码----2FA====账号----取件网址----取件密钥"></textarea></label>
         <div class="dialog-actions"><button class="button secondary" value="cancel" type="button" id="cancel-batch-enrollment">取消</button><button class="button primary" type="submit" id="submit-batch-enrollment">导入材料</button></div>
         <p id="batch-enrollment-status" class="muted" role="status"></p>
         <ul id="batch-enrollment-errors" class="batch-enrollment-errors hidden"></ul>
@@ -194,6 +198,6 @@
         <div class="dialog-actions"><button id="check-update" class="button secondary" type="button">检查更新</button><a id="release-link" class="button quiet hidden" target="_blank" rel="noreferrer">发行说明</a><button id="start-update" class="button primary" type="button" disabled>立即更新</button></div>
       </form>
     </dialog>
-    <script src="/static/app.js?v=security-challenge-cooldown-v1" defer></script>
+    <script src="/static/app.js?v=mailbox-pickup-api-v1" defer></script>
   </body>
 </html>

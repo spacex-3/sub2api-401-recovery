@@ -62,6 +62,8 @@ class AccountMaterialsUpdate(BaseModel):
     email_password: str = Field(default="", max_length=1000)
     openai_password: str = Field(default="", max_length=1000)
     totp_secret: str = Field(default="", max_length=500)
+    mailbox_url: str = Field(default="", max_length=1000)
+    mailbox_key: str = Field(default="", max_length=2000)
 
 
 class AccountEnrollmentCreate(BaseModel):
@@ -69,6 +71,8 @@ class AccountEnrollmentCreate(BaseModel):
     email_password: str = Field(default="", max_length=1000)
     openai_password: str = Field(min_length=1, max_length=1000)
     totp_secret: str = Field(default="", max_length=500)
+    mailbox_url: str = Field(default="", max_length=1000)
+    mailbox_key: str = Field(default="", max_length=2000)
     name: str = Field(default="", max_length=120)
 
 
@@ -608,6 +612,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry.email,
                 openai_password=entry.openai_password,
                 totp_secret=entry.totp_secret,
+                mailbox_url=entry.mailbox_url,
+                mailbox_key=entry.mailbox_key,
             )
             matches = rt.db.find_current_accounts_by_email(entry.email)
             if not matches:
@@ -621,6 +627,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "email": entry.email,
                         "openai_password": entry.openai_password,
                         "totp_secret": entry.totp_secret,
+                        "mailbox_url": entry.mailbox_url,
+                        "mailbox_key": entry.mailbox_key,
                     },
                 )
                 updated.append({"line": entry.line_number, "account_id": account_id})

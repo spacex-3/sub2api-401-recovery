@@ -23,6 +23,7 @@ SENSITIVE_KEYS = {
     "notes",
     "client_secret",
     "api_key",
+    "mailbox_key",
     "state",
 }
 
