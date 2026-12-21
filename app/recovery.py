@@ -2154,6 +2154,14 @@ class RecoveryCoordinator:
                 error_reason=reason,
             )
             task_ids = [task_id]
+        elif not task_ids:
+            blocked_task_id, created = self.db.create_automation_blocked_task(
+                account_id,
+                failure_class=classification.category.value,
+                reason=reason,
+            )
+            if created:
+                task_ids = [blocked_task_id]
         self.db.update_account_state(
             account_id,
             status="automation_blocked",
@@ -2161,7 +2169,22 @@ class RecoveryCoordinator:
             failure_reason=reason,
         )
         for skipped_task_id in task_ids:
-            self._log(skipped_task_id, "automation_blocked", reason)
+            self._log(
+                skipped_task_id,
+                "automation_blocked",
+                reason,
+                {
+                    "classification": classification.category.value,
+                    "recovery_started": False,
+                    "groups": [
+                        {
+                            "group_id": int(group["group_id"]),
+                            "name": str(group["name"]),
+                        }
+                        for group in self.db.account_groups_for(account_id)
+                    ],
+                },
+            )
 
     def _status_check(self, account_id: int, task_id: str, stage: str) -> AccountTestResult:
         self.db.set_task_stage(task_id, stage)

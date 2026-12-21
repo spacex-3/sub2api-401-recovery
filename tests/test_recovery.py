@@ -1273,7 +1273,13 @@ def test_scheduled_usage_check_reports_missing_material_that_blocks_recovery(dat
     assert result["auth_failures"] == 1
     assert result["queued"] == 0
     assert result["material_blocked"] == 1
-    assert database.list_tasks(limit=10) == []
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == 1
+    assert tasks[0]["status"] == "skipped"
+    assert tasks[0]["stage"] == "automation_blocked"
+    assert tasks[0]["groups"] == [{"group_id": 68, "name": "team"}]
+    logs = database.list_logs(tasks[0]["id"])
+    assert logs[-1]["message"] == "Automatic authorization requires: OpenAI 密码"
     assert database.get_mapping(717)["status"] == "automation_blocked"
     assert "缺材料阻止恢复：1" in notifier.messages[0][1]
     assert "恢复处理：缺少OpenAI 密码" in notifier.messages[0][1]
@@ -1590,7 +1596,10 @@ def test_worker_scan_notifies_once_when_missing_material_blocks_recovery(databas
     assert first["auth_failures"] == 1
     assert first["queued"] == 0
     assert second["queued"] == 0
-    assert database.list_tasks(limit=10) == []
+    tasks = database.list_tasks(limit=10)
+    assert len(tasks) == 1
+    assert tasks[0]["status"] == "skipped"
+    assert tasks[0]["stage"] == "automation_blocked"
     assert database.get_mapping(7)["status"] == "automation_blocked"
     assert len(notifier.messages) == 1
     assert "缺材料阻止恢复：1" in notifier.messages[0][1]
@@ -2018,7 +2027,12 @@ def test_probe_credential_check_revalidates_state_and_material(database, setting
     coordinator = RecoveryCoordinator(RecoveryRuntime(database, sub2api, FakeOAuth(), settings))
     assert coordinator.check_probe_credentials(71, "round_ac", {15})["status"] == expected
     tasks = database.list_tasks(limit=10)
-    assert len(tasks) == (1 if scenario in {"rate_limit_then_401", "queued_during_check"} else 0)
+    assert len(tasks) == (
+        1 if scenario in {"rate_limit_then_401", "missing_material", "queued_during_check"} else 0
+    )
+    if scenario == "missing_material":
+        assert tasks[0]["status"] == "skipped"
+        assert tasks[0]["stage"] == "automation_blocked"
     assert database.acquire_account_lock(71, ttl_seconds=60)  # released on every return path
 
 

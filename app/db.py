@@ -1550,6 +1550,61 @@ class Database:
             )
         return [str(row["id"]) for row in rows]
 
+    def create_automation_blocked_task(
+        self,
+        account_id: int,
+        *,
+        failure_class: str,
+        reason: str,
+        trigger: str = "automatic-material-check",
+    ) -> tuple[str, bool]:
+        """Record a terminal missing-material result without queueing worker work."""
+        now = utc_now()
+        safe_reason = safe_message(reason)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            latest = conn.execute(
+                """
+                SELECT id, status, stage, error_reason
+                FROM recovery_tasks
+                WHERE sub2api_account_id=?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (account_id,),
+            ).fetchone()
+            if (
+                latest
+                and latest["status"] == "skipped"
+                and latest["stage"] == "automation_blocked"
+                and str(latest["error_reason"] or "") == safe_reason
+            ):
+                conn.commit()
+                return str(latest["id"]), False
+            task_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO recovery_tasks(
+                    id, sub2api_account_id, trigger, status, stage, attempt,
+                    failure_class, error_reason, available_at, finished_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 'skipped', 'automation_blocked', 0,
+                          ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    account_id,
+                    trigger,
+                    failure_class,
+                    safe_reason,
+                    now,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        return task_id, True
+
     def claim_next_task(self, worker_id: str) -> dict[str, Any] | None:
         now = utc_now()
         with self.connect() as conn:

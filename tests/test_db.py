@@ -27,6 +27,32 @@ def test_credentials_are_encrypted_and_not_returned(database):
     assert database.load_credentials(8)["refresh_token"] == "refresh-secret"
 
 
+def test_automation_blocked_task_is_terminal_and_deduplicated(database):
+    database.upsert_account_snapshot(
+        {"sub2api_account_id": 82, "email": "blocked@example.com", "status": "auth_failed"}
+    )
+
+    first_id, first_created = database.create_automation_blocked_task(
+        82,
+        failure_class="401_AUTH_FAILURE",
+        reason="Automatic authorization requires: OpenAI 密码",
+    )
+    second_id, second_created = database.create_automation_blocked_task(
+        82,
+        failure_class="401_AUTH_FAILURE",
+        reason="Automatic authorization requires: OpenAI 密码",
+    )
+
+    assert first_created is True
+    assert second_created is False
+    assert second_id == first_id
+    task = database.get_task(first_id)
+    assert task["status"] == "skipped"
+    assert task["stage"] == "automation_blocked"
+    assert task["attempt"] == 0
+    assert database.claim_next_task("worker") is None
+
+
 def test_preimported_material_only_fills_missing_account_material(database):
     database.save_imported_account_material(
         "future@example.com",
