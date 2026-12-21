@@ -26,6 +26,7 @@ from .note_credentials import NoteCredentials, parse_account_notes
 from .notifications import BarkNotificationError, BarkNotifier
 from .oauth import OAuthError, OpenAIOAuthClient, TokenSet, build_authorization_url, generate_pkce
 from .redaction import safe_error
+from .replacement import replacement_message, route_replacement
 from .sub2api import AccountTestResult, Sub2APIClient, Sub2APIError
 from .totp import TOTPError
 
@@ -1851,6 +1852,17 @@ class RecoveryCoordinator:
             or task.get("username")
             or f"ID {task['sub2api_account_id']}"
         )
+        if task.get("stage") == "account_replaced":
+            detail = next((row.get("detail") for row in reversed(self.db.list_logs(task_id))
+                           if row.get("stage") == "replacement_groups"), None)
+            if detail and detail.get("old_id") == task["sub2api_account_id"]:
+                title, body = replacement_message(account, detail)
+            else:
+                title = "⚠️ Sub2API 账号已替换，分组待核对"
+                body = f"{account} #{task['sub2api_account_id']}"
+            self._send_bark(title, body, event_type="recovery_replaced",
+                            detail={"task_id": task_id, "account_id": task["sub2api_account_id"]})
+            return
         lines = [
             f"账号：{account}",
             f"账号 ID：{task['sub2api_account_id']}",
@@ -2690,6 +2702,15 @@ class RecoveryCoordinator:
                 message="Replacement account was created, but the original account could not be disabled",
                 detail=_sub2api_technical_detail(exc),
             )
+        routing = route_replacement(
+            self.sub2api, self.db, account_id, int(replacement_id),
+            old_identity=str(existing.get("chatgpt_account_id") or ""),
+            new_identity=token_set.chatgpt_account_id, email=returned_email,
+            new_plan=token_set.plan_type or "",
+        )
+        if task_id:
+            self._log(task_id, "replacement_groups", routing["reason"] or "替换账号分组已核验",
+                      detail=routing, level="INFO" if routing["routed"] else "WARNING")
         return int(replacement_id)
 
     def _schedule_automatic_retry(

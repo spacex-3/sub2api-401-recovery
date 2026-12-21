@@ -15,6 +15,7 @@ from app.recovery import (
     _select_upstream_probe_model,
 )
 from app.sub2api import AccountTestResult, Sub2APIError
+from app.replacement import route_replacement
 
 
 class FakeSub2API:
@@ -54,6 +55,30 @@ class ReplacementSub2API(FakeSub2API):
         super().__init__()
         self.created = []
         self.disabled = []
+        self.moves = []
+        self.rows = {
+            7: {"id": 7, "platform": "openai", "type": "oauth", "status": "error", "schedulable": False,
+                "credentials": {"email": "demo@example.com", "chatgpt_account_id": "acct-old", "plan_type": "team"},
+                "group_ids": [3, 9]},
+            42: {"id": 42, "platform": "openai", "type": "oauth", "status": "active", "schedulable": True,
+                 "credentials": {"email": "demo@example.com", "chatgpt_account_id": "acct-new", "plan_type": "free"},
+                 "group_ids": []},
+        }
+
+    def list_groups(self):
+        return [{"id": i, "name": n} for i, n in [(1, "free"), (2, "team"), (3, "0刀team"), (9, "other")]]
+
+    def get_account(self, account_id):
+        return self.rows[account_id]
+
+    def move_account_between_groups(self, account_id, *, source_group_ids, target_group_ids,
+                                    expected_group_ids, expected_plan_type):
+        item = self.rows[account_id]
+        assert set(item["group_ids"]) == expected_group_ids
+        assert item["credentials"]["plan_type"] == expected_plan_type
+        self.moves.append(account_id)
+        item["group_ids"] = sorted((expected_group_ids - source_group_ids) | target_group_ids)
+        return item
 
     def list_accounts(self):
         return []
@@ -278,6 +303,7 @@ class ReplacementOAuth:
             expires_in=3600,
             client_id="client",
             email="demo@example.com",
+            plan_type="free",
             chatgpt_account_id=self.chatgpt_account_id,
             organization_id=self.organization_id,
         )
@@ -1735,6 +1761,81 @@ def test_oauth_identity_change_creates_replacement_account(database, settings):
     assert replacement_credentials["refresh_token"] == "replacement-refresh"
     assert replacement_credentials["email_password"] == "mail-secret"
     assert database.get_oauth_session(session["id"])["status"] == "completed"
+    assert sub2api.moves == [42, 7]
+    assert [g["group_id"] for g in database.account_groups_for(7)] == [9]
+    assert [g["group_id"] for g in database.account_groups_for(42)] == [1]
+    settings.bark_url = "https://example.invalid/bark"
+    coordinator.notifier = CapturingNotifier()
+    coordinator._notify_recovery_outcome(task_id)
+    [(title, body)] = coordinator.notifier.messages
+    assert "已替换" in title and "恢复成功" not in title
+    assert "原账号 #7 · team · 0刀team" in body
+    assert "新账号 #42 · free · free" in body
+    assert "team → free" in body
+    assert "replacement-refresh" not in body
+    assert "acct-new" not in str(database.list_logs(task_id))
+
+
+@pytest.mark.parametrize("plan, target", [("free", 1), ("plus", 2), ("team", 3), ("business", 3)])
+def test_route_replacement_preserves_original_business_group(database, plan, target):
+    api = ReplacementSub2API()
+    for aid in (7, 42):
+        database.upsert_account_snapshot({"sub2api_account_id": aid, "status": "observed"})
+    api.rows[42]["credentials"]["plan_type"] = plan
+    api.rows[7]["group_ids"] = [3]
+    result = route_replacement(api, database, 7, 42, old_identity="acct-old", new_identity="acct-new",
+                               email="demo@example.com", new_plan=plan)
+    assert result["routed"]
+    assert api.moves == [42, 7]
+    assert api.rows[42]["group_ids"] == [target]
+    assert api.rows[7]["group_ids"] == []
+    assert api.rows[7]["schedulable"] is False
+
+
+@pytest.mark.parametrize("case", ["conflict", "identity", "ambiguous", "unknown", "old_enabled", "unconfirmed"])
+def test_route_replacement_no_detach_without_verification(database, case):
+    api = ReplacementSub2API()
+    if case == "conflict":
+        api.rows[42]["group_ids"] = [2]
+    elif case == "identity":
+        api.rows[42]["credentials"]["chatgpt_account_id"] = "wrong"
+    elif case == "ambiguous":
+        api.rows[7]["group_ids"] = [2, 3]
+    elif case == "unknown":
+        api.rows[42]["credentials"]["plan_type"] = ""
+    elif case == "old_enabled":
+        api.rows[7]["schedulable"] = True
+    elif case == "unconfirmed":
+        api.move_account_between_groups = lambda *a, **kw: {}
+    result = route_replacement(api, database, 7, 42, old_identity="acct-old", new_identity="acct-new",
+                               email="demo@example.com", new_plan="free")
+    assert not result["routed"]
+    assert 3 in api.rows[7]["group_ids"]
+    assert not api.moves
+
+
+def test_replacement_partial_write_is_reported_and_safe_to_resume(database):
+    api = ReplacementSub2API()
+    for aid in (7, 42):
+        database.upsert_account_snapshot({"sub2api_account_id": aid, "status": "observed"})
+    move = api.move_account_between_groups
+
+    def fail_second(account_id, **kwargs):
+        if account_id == 7:
+            raise Sub2APIError("group", 500, "sensitive response")
+        return move(account_id, **kwargs)
+
+    api.move_account_between_groups = fail_second
+    args = dict(old_identity="acct-old", new_identity="acct-new", email="demo@example.com", new_plan="free")
+    detail = route_replacement(api, database, 7, 42, **args)
+    assert not detail["routed"]
+    assert "旧账号退组未确认" == detail["reason"]
+    assert "sensitive response" not in str(detail)
+    assert api.rows[42]["group_ids"] == [1]
+    assert api.rows[7]["group_ids"] == [3, 9]
+    api.move_account_between_groups = move
+    assert route_replacement(api, database, 7, 42, **args)["routed"]
+    assert api.moves == [42, 7]
 
 
 def test_oauth_workspace_mismatch_preserves_original_credentials(database, settings):
