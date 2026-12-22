@@ -43,11 +43,18 @@ def test_accounts_endpoint_includes_accounts_beyond_default_database_page(settin
         runtime.db.replace_account_groups(201, [{"id": 15, "name": "team"}])
 
         login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "password"})
+        all_accounts = client.get(
+            "/api/v1/accounts",
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+        )
         response = client.get(
             "/api/v1/accounts?group_id=15",
             headers={"Authorization": f"Bearer {login.json()['access_token']}"},
         )
 
+        assert all_accounts.status_code == 200
+        assert all_accounts.json()["total"] == 201
+        assert len(all_accounts.json()["items"]) == 201
         assert response.status_code == 200
         assert response.json()["total"] == 1
         last_account = next(item for item in response.json()["items"] if item["sub2api_account_id"] == 201)
@@ -95,7 +102,18 @@ def test_task_list_and_detail_include_current_account_groups(settings):
             503,
             [{"id": 6, "name": "free"}, {"id": 15, "name": "team"}],
         )
+        runtime.db.upsert_account_snapshot(
+            {"sub2api_account_id": 504, "email": "plain@example.com", "status": "healthy"}
+        )
         task_id, _ = runtime.db.create_task(503, trigger="test")
+        runtime.db.append_log(
+            task_id,
+            level="INFO",
+            stage="email_code",
+            message="Email verification code received and submitted",
+        )
+        runtime.db.finish_task(task_id, status="succeeded", stage="succeeded")
+        task_without_email_code, _ = runtime.db.create_task(504, trigger="test")
         login = client.post(
             "/api/v1/auth/login", json={"username": "admin", "password": "password"}
         )
@@ -110,7 +128,13 @@ def test_task_list_and_detail_include_current_account_groups(settings):
         ]
         listed = next(item for item in task_list.json()["items"] if item["id"] == task_id)
         assert listed["groups"] == expected
+        assert listed["used_email_verification"] == 1
         assert task_detail.json()["groups"] == expected
+        assert task_detail.json()["used_email_verification"] == 1
+        without_email_code = next(
+            item for item in task_list.json()["items"] if item["id"] == task_without_email_code
+        )
+        assert without_email_code["used_email_verification"] == 0
 
 
 def test_mailbox_pool_hides_password_until_explicit_secret_request(settings):

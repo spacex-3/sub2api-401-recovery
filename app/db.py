@@ -780,6 +780,40 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def account_groups_for_many(
+        self, account_ids: list[int]
+    ) -> dict[int, list[dict[str, Any]]]:
+        """Load group memberships in bounded batches instead of one query per account."""
+        result: dict[int, list[dict[str, Any]]] = {
+            int(account_id): [] for account_id in account_ids
+        }
+        unique_ids = list(dict.fromkeys(int(account_id) for account_id in account_ids))
+        with self.connect() as conn:
+            for start in range(0, len(unique_ids), 500):
+                batch = unique_ids[start : start + 500]
+                if not batch:
+                    continue
+                placeholders = ", ".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    SELECT m.sub2api_account_id, g.group_id, g.name,
+                           g.auto_relogin_enabled, g.scan_interval_seconds,
+                           g.last_relogin_scan_at, g.credential_check_enabled,
+                           g.credential_check_interval_seconds, g.last_credential_check_at,
+                           g.disabled_group_move_enabled, g.disabled_group_target_id
+                    FROM account_group_memberships m
+                    JOIN account_groups g ON g.group_id=m.group_id
+                    WHERE m.sub2api_account_id IN ({placeholders})
+                    ORDER BY m.sub2api_account_id, lower(g.name), g.group_id
+                    """,
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    account_id = int(item.pop("sub2api_account_id"))
+                    result.setdefault(account_id, []).append(item)
+        return result
+
     def update_account_group_policy(
         self,
         group_id: int,
@@ -1432,6 +1466,10 @@ class Database:
         row = self.get_mapping(account_id)
         if not row:
             return {}
+        return self.credentials_from_mapping(row)
+
+    def credentials_from_mapping(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Decrypt credentials from an already-loaded account row."""
         credentials = self.secret_box.decrypt_json(row.get("credentials_encrypted"))
         for encrypted_key, output_key in (
             ("email_password_encrypted", "email_password"),
@@ -1712,7 +1750,12 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT t.*, m.email, m.username
+                SELECT t.*, m.email, m.username,
+                    EXISTS (
+                        SELECT 1 FROM recovery_logs l
+                        WHERE l.task_id=t.id AND l.stage='email_code'
+                          AND l.message='Email verification code received and submitted'
+                    ) AS used_email_verification
                 FROM recovery_tasks t
                 LEFT JOIN account_mapping m
                     ON m.sub2api_account_id=t.sub2api_account_id
@@ -1743,7 +1786,12 @@ class Database:
                         THEN 'account_deleted'
                         ELSE m.status
                     END AS account_status,
-                    EXISTS (SELECT 1 FROM task_evidence e WHERE e.task_id=t.id) AS has_evidence
+                    EXISTS (SELECT 1 FROM task_evidence e WHERE e.task_id=t.id) AS has_evidence,
+                    EXISTS (
+                        SELECT 1 FROM recovery_logs l
+                        WHERE l.task_id=t.id AND l.stage='email_code'
+                          AND l.message='Email verification code received and submitted'
+                    ) AS used_email_verification
                 FROM recovery_tasks t
                 LEFT JOIN account_mapping m ON m.sub2api_account_id=t.sub2api_account_id
                 ORDER BY t.created_at DESC LIMIT ? OFFSET ?
@@ -1751,13 +1799,17 @@ class Database:
                 (limit, offset),
             ).fetchall()
         result = []
-        groups_by_account: dict[int, list[dict[str, Any]]] = {}
+        account_ids = list(
+            dict.fromkeys(int(row["sub2api_account_id"]) for row in rows)
+        )
+        groups_by_account = self.account_groups_for_many(account_ids)
         for row in rows:
             item = dict(row)
             account_id = int(item["sub2api_account_id"])
-            if account_id not in groups_by_account:
-                groups_by_account[account_id] = self._task_account_groups(account_id)
-            item["groups"] = groups_by_account[account_id]
+            item["groups"] = [
+                {"group_id": int(group["group_id"]), "name": str(group["name"])}
+                for group in groups_by_account.get(account_id, [])
+            ]
             item["has_disabled_page_evidence"] = self.task_has_disabled_page_evidence(str(item["id"]))
             result.append(item)
         return result

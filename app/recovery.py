@@ -3050,13 +3050,16 @@ class RecoveryCoordinator:
     def accounts_view(
         self, *, limit: int | None = None, offset: int = 0, group_id: int | None = None
     ) -> list[dict[str, Any]]:
+        rows = self.db.list_accounts(limit=limit, offset=offset, group_id=group_id)
+        account_ids = [int(row["sub2api_account_id"]) for row in rows]
+        groups_by_account = self.db.account_groups_for_many(account_ids)
         return [
             public_account(
                 row,
-                self.db.load_credentials(int(row["sub2api_account_id"])),
-                self.db.account_groups_for(int(row["sub2api_account_id"])),
+                self.db.credentials_from_mapping(row),
+                groups_by_account.get(int(row["sub2api_account_id"]), []),
             )
-            for row in self.db.list_accounts(limit=limit, offset=offset, group_id=group_id)
+            for row in rows
         ]
 
     def delete_confirmed_disabled_accounts(self, account_ids: list[int]) -> dict[str, Any]:

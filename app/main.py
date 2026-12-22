@@ -429,7 +429,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def accounts(
         status_filter: str = Query(default="", alias="status"),
         group_id: int | None = Query(default=None, ge=1),
-        limit: int = Query(default=200, ge=1, le=500),
+        limit: int = Query(default=5000, ge=1, le=5000),
         offset: int = Query(default=0, ge=0),
         rt: AppRuntime = Depends(runtime),
         _: SessionToken = Depends(auth_required),

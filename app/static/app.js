@@ -1,9 +1,10 @@
 const savedTheme = localStorage.getItem("recovery_theme") === "dark" ? "dark" : "light";
 document.documentElement.dataset.theme = savedTheme;
-const state = { token: localStorage.getItem("recovery_token") || "", accounts: [], tasks: [], mailboxes: [], accountGroups: [], mailboxSecrets: new Map(), mailboxVerificationStarting: false, selectedVerificationEmail: "", editingMailboxId: "", reauthSession: null, materialsAccountId: "", accountEnrollmentId: localStorage.getItem("recovery_account_enrollment") || "", accountEnrollmentTimer: null, profiles: [], activeProfileId: null, sync: { status: "never" }, update: null, lastUpdatedAt: null, busyActions: new Set(), selectedDisabledAccountIds: new Set(), accountSort: { key: "id", direction: "asc" }, selectedAccountId: "", selectedTask: null, recoveryPreviewSignature: "", activeView: localStorage.getItem("recovery_view") || "console" };
+const state = { token: localStorage.getItem("recovery_token") || "", accounts: [], tasks: [], mailboxes: [], accountGroups: [], mailboxSecrets: new Map(), mailboxVerificationStarting: false, selectedVerificationEmail: "", editingMailboxId: "", reauthSession: null, materialsAccountId: "", accountEnrollmentId: localStorage.getItem("recovery_account_enrollment") || "", accountEnrollmentTimer: null, profiles: [], activeProfileId: null, sync: { status: "never" }, update: null, lastUpdatedAt: null, busyActions: new Set(), selectedDisabledAccountIds: new Set(), accountSort: { key: "id", direction: "asc" }, accountPage: 0, selectedAccountId: "", selectedTask: null, recoveryPreviewSignature: "", activeView: localStorage.getItem("recovery_view") || "console" };
 const $ = (selector) => document.querySelector(selector);
 const DASHBOARD_REFRESH_MS = 30000;
 const TASK_DETAIL_REFRESH_MS = 2000;
+const ACCOUNT_PAGE_SIZE = 200;
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
 const TERMINAL_TASK_STATUSES = new Set(["succeeded", "failed", "skipped", "manual_required"]);
 const DIRECT_OAUTH_401_MESSAGE = "Sub2API confirmed OAuth 401; starting OAuth reauthorization";
@@ -336,6 +337,11 @@ function statusLabel(value) {
   return STATUS_LABELS[value] || value || "未知";
 }
 
+function taskStageLabel(task) {
+  if (task?.status === "succeeded" && task.used_email_verification) return "已完成（需邮箱验证码）";
+  return stageLabel(task?.stage);
+}
+
 function accountSortValue(account, key) {
   if (key === "account") return String(account.email || account.username || "").trim().toLowerCase() || null;
   if (key === "id") {
@@ -650,8 +656,7 @@ function collectSettings() {
 async function loadAll() {
   if (dashboardLoadInFlight) return dashboardLoadInFlight;
   dashboardLoadInFlight = (async () => {
-    const selectedGroupId = $("#account-group-filter")?.value || "";
-    const accountsPath = `/api/v1/accounts?limit=200${selectedGroupId ? `&group_id=${encodeURIComponent(selectedGroupId)}` : ""}`;
+    const accountsPath = "/api/v1/accounts?limit=5000";
     const [dashboard, accounts, tasks, mailboxes, accountGroups] = await Promise.all([api("/api/v1/dashboard"), api(accountsPath), api("/api/v1/tasks?limit=80"), api("/api/v1/mailboxes"), api("/api/v1/account-groups")]);
     state.accounts = accounts.items || [];
     state.tasks = tasks.items || [];
@@ -742,10 +747,32 @@ function isConsoleAttentionAccount(account) {
   return accountGroupForUi(account) === "attention";
 }
 
+function isAutoRecoveryAccount(account) {
+  const enabledGroupIds = new Set(
+    state.accountGroups
+      .filter((group) => Boolean(group.auto_relogin_enabled))
+      .map((group) => String(group.group_id)),
+  );
+  return (account.groups || []).some((group) => enabledGroupIds.has(String(group.group_id)));
+}
+
+function consoleAccountsForCurrentFilter() {
+  const search = $("#console-account-search")?.value.trim().toLowerCase() || "";
+  const filter = $("#console-account-filter")?.value ?? "attention";
+  return state.accounts.filter((account) => {
+    if (filter !== "all" && !isAutoRecoveryAccount(account)) return false;
+    if (!["", "all"].includes(filter) && accountGroupForUi(account) !== filter) return false;
+    if (!search) return true;
+    return [account.email, account.username, account.sub2api_account_id].some((value) => String(value ?? "").toLowerCase().includes(search));
+  });
+}
+
 function ensureSelectedAccount() {
-  if (state.accounts.some((account) => isVisibleAccount(account) && String(account.sub2api_account_id) === String(state.selectedAccountId))) return;
-  const candidates = state.accounts.filter(isVisibleAccount).sort((left, right) => accountPriority(left) - accountPriority(right) || Number(left.sub2api_account_id) - Number(right.sub2api_account_id));
+  const visible = consoleAccountsForCurrentFilter();
+  if (visible.some((account) => String(account.sub2api_account_id) === String(state.selectedAccountId))) return false;
+  const candidates = visible.sort((left, right) => accountPriority(left) - accountPriority(right) || Number(left.sub2api_account_id) - Number(right.sub2api_account_id));
   state.selectedAccountId = candidates.length ? String(candidates[0].sub2api_account_id) : "";
+  return true;
 }
 
 function latestTaskForAccount(accountId) {
@@ -782,19 +809,14 @@ function updateDisabledAccountSelectionControls(visibleEligible = []) {
 }
 
 function renderConsoleAccounts() {
-  const search = $("#console-account-search").value.trim().toLowerCase();
   const filter = $("#console-account-filter").value;
-  const groupLabels = { attention: "需要处理", processing: "处理中", normal: "正常账号", "": "全部账号" };
+  const groupLabels = { attention: "需要处理", processing: "处理中", normal: "正常账号", "": "监控分组全部", all: "全部账号" };
   $("#console-account-heading").textContent = groupLabels[filter] || "账号";
-  const visibleAccounts = state.accounts.filter(isVisibleAccount);
-  const items = visibleAccounts
-    .filter((account) => {
-      if (filter && accountGroupForUi(account) !== filter) return false;
-      if (!search) return true;
-      return [account.email, account.username, account.sub2api_account_id].some((value) => String(value ?? "").toLowerCase().includes(search));
-    })
+  const monitoredAccounts = state.accounts.filter(isAutoRecoveryAccount);
+  const baseAccounts = filter === "all" ? state.accounts : monitoredAccounts;
+  const items = consoleAccountsForCurrentFilter()
     .sort((left, right) => accountPriority(left) - accountPriority(right) || Number(left.sub2api_account_id) - Number(right.sub2api_account_id));
-  $("#console-account-count").textContent = `${items.length}/${visibleAccounts.length}`;
+  $("#console-account-count").textContent = `${items.length}/${baseAccounts.length}`;
   $("#console-accounts-empty").classList.toggle("hidden", items.length > 0);
   const list = $("#console-account-list");
   const scrollTop = list.scrollTop;
@@ -804,7 +826,7 @@ function renderConsoleAccounts() {
     const task = latestTaskForAccount(accountId);
     const retryWaiting = accountStatusForUi(account) === "retry_wait";
     const secondary = accountSecondaryText(account);
-    return `<button class="console-account ${selected ? "selected" : ""}" type="button" data-select-account="${escapeHtml(accountId)}" aria-pressed="${selected}"><span class="console-account-copy"><strong>${escapeHtml(accountName(account))}</strong><span>${escapeHtml(secondary)}</span></span><span class="console-account-side"><span class="console-account-side-top"><code>#${escapeHtml(accountId)}</code>${task ? `<small>${escapeHtml(stageLabel(task.stage))}</small>` : ""}</span><span class="console-account-side-bottom">${materialStatus(account)}${stateBadge(retryWaiting ? "retry_wait" : accountStatusForUi(account))}${retryWaiting ? `<small class="console-account-retry-at">预计 ${escapeHtml(formatCompactDate(task.available_at))}</small>` : ""}</span></span></button>`;
+    return `<button class="console-account ${selected ? "selected" : ""}" type="button" data-select-account="${escapeHtml(accountId)}" aria-pressed="${selected}"><span class="console-account-copy"><strong>${escapeHtml(accountName(account))}</strong><span>${escapeHtml(secondary)}</span></span><span class="console-account-side"><span class="console-account-side-top"><code>#${escapeHtml(accountId)}</code>${task ? `<small>${escapeHtml(taskStageLabel(task))}</small>` : ""}</span><span class="console-account-side-bottom">${materialStatus(account)}${stateBadge(retryWaiting ? "retry_wait" : accountStatusForUi(account))}${retryWaiting ? `<small class="console-account-retry-at">预计 ${escapeHtml(formatCompactDate(task.available_at))}</small>` : ""}</span></span></button>`;
   }).join("");
   list.scrollTop = scrollTop;
 }
@@ -996,7 +1018,7 @@ function startSelectedTaskRefresh(task) {
       if (String(latest.sub2api_account_id) !== String(state.selectedAccountId)) return;
       state.selectedTask = latest;
       const taskIndex = state.tasks.findIndex((item) => String(item.id) === String(latest.id));
-      if (taskIndex >= 0) state.tasks[taskIndex] = { ...state.tasks[taskIndex], status: latest.status, stage: latest.stage, available_at: latest.available_at };
+      if (taskIndex >= 0) state.tasks[taskIndex] = { ...state.tasks[taskIndex], status: latest.status, stage: latest.stage, available_at: latest.available_at, used_email_verification: latest.used_email_verification };
       renderConsole();
       if (TERMINAL_TASK_STATUSES.has(latest.status)) stopSelectedTaskRefresh();
     } catch (_) {
@@ -1044,7 +1066,11 @@ function renderAccounts() {
     if (!search) return true;
     return [item.email, item.username, item.sub2api_account_id].some((value) => String(value ?? "").toLowerCase().includes(search));
   }).sort((left, right) => compareAccountValues(left, right, state.accountSort.key, state.accountSort.direction) || compareAccountValues(left, right, "id"));
-  const visibleEligible = items.filter(isDeletionEligible);
+  const pageCount = Math.max(1, Math.ceil(items.length / ACCOUNT_PAGE_SIZE));
+  state.accountPage = Math.min(Math.max(0, state.accountPage), pageCount - 1);
+  const pageStart = state.accountPage * ACCOUNT_PAGE_SIZE;
+  const pageItems = items.slice(pageStart, pageStart + ACCOUNT_PAGE_SIZE);
+  const visibleEligible = pageItems.filter(isDeletionEligible);
   $("#accounts-head").innerHTML = [
     '<th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th>',
     accountSortHeader("account", ACCOUNT_SORT_LABELS.account),
@@ -1058,7 +1084,7 @@ function renderAccounts() {
   ].join("");
   $("#accounts-empty").classList.toggle("hidden", items.length > 0);
   $("#accounts-empty").textContent = state.accounts.some(isVisibleAccount) && !items.length ? "没有匹配账号。" : "当前没有需要显示的账号。";
-  $("#accounts-body").innerHTML = items.map((account) => {
+  $("#accounts-body").innerHTML = pageItems.map((account) => {
     const eligible = isDeletionEligible(account);
     const accountId = String(account.sub2api_account_id);
     const latestTask = latestTaskForAccount(accountId);
@@ -1076,6 +1102,11 @@ function renderAccounts() {
     <td><div class="row-actions">${actionButton("materials", account.sub2api_account_id, "材料")}${recoveryAction}${isRateLimitedAccount(account) ? "" : actionButton("reauth", account.sub2api_account_id, "重新授权")}${actionButton("test", account.sub2api_account_id, "检查状态")}${latestTask?.stage === "account_disabled" ? actionButton("detail", latestTask.id, "诊断日志") : ""}</div></td>
   </tr>`;
   }).join("");
+  const pagination = $("#accounts-pagination");
+  pagination.classList.toggle("hidden", items.length <= ACCOUNT_PAGE_SIZE);
+  $("#accounts-page-summary").textContent = items.length ? `第 ${state.accountPage + 1}/${pageCount} 页，共 ${items.length} 个账号` : "";
+  $("#accounts-page-prev").disabled = state.accountPage === 0;
+  $("#accounts-page-next").disabled = state.accountPage >= pageCount - 1;
   updateDisabledAccountSelectionControls(visibleEligible);
 }
 
@@ -1402,6 +1433,13 @@ async function deleteSelectedDisabledAccounts() {
 
 function renderTasks() {
   const search = $("#task-search").value.trim().toLowerCase();
+  const statusFilter = $("#task-status-filter").value;
+  const stageFilter = $("#task-stage-filter").value;
+  const taskGroupSelect = $("#task-group-filter");
+  const currentGroup = taskGroupSelect.value;
+  taskGroupSelect.innerHTML = `<option value="">全部分组</option>${state.accountGroups.map((group) => `<option value="${escapeHtml(group.group_id)}">${escapeHtml(group.name)}</option>`).join("")}`;
+  taskGroupSelect.value = state.accountGroups.some((group) => String(group.group_id) === currentGroup) ? currentGroup : "";
+  const selectedGroupId = taskGroupSelect.value;
   const grouped = new Map();
   state.tasks.forEach((task) => {
     const key = String(task.sub2api_account_id ?? task.email ?? task.username ?? task.id);
@@ -1413,11 +1451,18 @@ function renderTasks() {
     existing.count += 1;
     if (new Date(task.created_at).getTime() > new Date(existing.task.created_at).getTime()) existing.task = task;
   });
-  const items = [...grouped.values()].filter(({ task }) => !search || [task.id, task.email, task.username, task.sub2api_account_id, taskGroupNames(task), task.status, task.stage, statusLabel(task.status), stageLabel(task.stage)].some((value) => String(value ?? "").toLowerCase().includes(search)));
+  const items = [...grouped.values()].filter(({ task }) => {
+    if (selectedGroupId && !(task.groups || []).some((group) => String(group.group_id) === selectedGroupId)) return false;
+    if (statusFilter === "processing" && !["queued", "running"].includes(task.status)) return false;
+    if (statusFilter && statusFilter !== "processing" && task.status !== statusFilter) return false;
+    if (stageFilter === "email_verification" && !task.used_email_verification) return false;
+    if (stageFilter && stageFilter !== "email_verification" && task.stage !== stageFilter) return false;
+    return !search || [task.id, task.email, task.username, task.sub2api_account_id, taskGroupNames(task), task.status, task.stage, statusLabel(task.status), taskStageLabel(task)].some((value) => String(value ?? "").toLowerCase().includes(search));
+  });
   $("#tasks-empty").classList.toggle("hidden", items.length > 0);
   $("#tasks-empty").textContent = state.tasks.length && !items.length ? "没有匹配任务。" : "暂无恢复任务。";
   $("#tasks-body").innerHTML = items.map(({ task, count }) => `<tr>
-    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(taskGroupNames(task))}</td><td>${escapeHtml(stageLabel(task.stage))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
+    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(taskGroupNames(task))}</td><td>${escapeHtml(taskStageLabel(task))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
     <td><div class="row-actions">${actionButton("detail", task.id, "日志")}${["failed", "manual_required"].includes(task.status) && task.account_status !== "account_deleted" ? actionButton("retry-task", task.id, "重试") : ""}</div></td>
   </tr>`).join("");
 }
@@ -1680,7 +1725,7 @@ async function completeReauth() {
 
 function renderTaskDetail(task) {
   $("#task-title").textContent = `任务 ${task.id.slice(0, 8)}`;
-  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>分组</strong>${escapeHtml(taskGroupNames(task))}</span><span><strong>阶段</strong>${escapeHtml(stageLabel(task.stage))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
+  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>分组</strong>${escapeHtml(taskGroupNames(task))}</span><span><strong>阶段</strong>${escapeHtml(taskStageLabel(task))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
   const logs = $("#task-logs");
   const stickToBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 32;
   releaseTaskEvidencePreviews(logs);
@@ -1865,8 +1910,16 @@ $("#scan-button").addEventListener("click", async () => {
   } catch (error) { alert(error.message); }
   finally { button.disabled = false; if (label) label.textContent = "扫描账号"; else button.textContent = "扫描账号"; }
 });
-$("#console-account-search").addEventListener("input", renderConsole);
-$("#console-account-filter").addEventListener("change", renderConsole);
+$("#console-account-search").addEventListener("input", () => {
+  const changed = ensureSelectedAccount();
+  renderConsole();
+  if (changed) loadSelectedTask();
+});
+$("#console-account-filter").addEventListener("change", () => {
+  const changed = ensureSelectedAccount();
+  renderConsole();
+  if (changed) loadSelectedTask();
+});
 $("#console-account-list").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-select-account]");
   if (button) selectAccount(button.dataset.selectAccount);
@@ -1881,9 +1934,11 @@ $("#open-selected-logs").addEventListener("click", async () => {
   showView("logs");
   await openTask(task.id);
 });
-$("#account-search").addEventListener("input", renderAccounts);
-$("#account-filter").addEventListener("change", renderAccounts);
-$("#account-group-filter").addEventListener("change", () => { loadAll().catch((error) => { alert(error.message); }); });
+$("#account-search").addEventListener("input", () => { state.accountPage = 0; renderAccounts(); });
+$("#account-filter").addEventListener("change", () => { state.accountPage = 0; renderAccounts(); });
+$("#account-group-filter").addEventListener("change", () => { state.accountPage = 0; renderAccounts(); });
+$("#accounts-page-prev").addEventListener("click", () => { state.accountPage = Math.max(0, state.accountPage - 1); renderAccounts(); });
+$("#accounts-page-next").addEventListener("click", () => { state.accountPage += 1; renderAccounts(); });
 $("#group-policies-body").addEventListener("change", (event) => {
   const checkbox = event.target.closest("input[data-group-enabled], input[data-credential-check-enabled], input[data-disabled-move-enabled]");
   if (!checkbox) return;
@@ -1923,9 +1978,13 @@ $("#accounts-head").addEventListener("click", (event) => {
   const key = button.dataset.accountSort;
   if (state.accountSort.key === key) state.accountSort.direction = state.accountSort.direction === "asc" ? "desc" : "asc";
   else state.accountSort = { key, direction: "asc" };
+  state.accountPage = 0;
   renderAccounts();
 });
 $("#task-search").addEventListener("input", renderTasks);
+$("#task-group-filter").addEventListener("change", renderTasks);
+$("#task-status-filter").addEventListener("change", renderTasks);
+$("#task-stage-filter").addEventListener("change", renderTasks);
 $("#accounts-body").addEventListener("click", (event) => { const button = event.target.closest("button[data-action]"); if (button) handleAction(button.dataset.action, button.dataset.id); });
 $("#tasks-body").addEventListener("click", (event) => { const button = event.target.closest("button[data-action]"); if (button) handleAction(button.dataset.action, button.dataset.id); });
 $("#task-dialog").addEventListener("close", () => { activeTaskId = ""; stopTaskDialogRefresh(); releaseTaskEvidencePreviews($("#task-logs")); });
