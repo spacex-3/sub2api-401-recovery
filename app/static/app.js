@@ -342,6 +342,11 @@ function taskStageLabel(task) {
   return stageLabel(task?.stage);
 }
 
+function planLabel(value) {
+  const plan = String(value || "").trim();
+  return plan || "-";
+}
+
 function accountSortValue(account, key) {
   if (key === "account") return String(account.email || account.username || "").trim().toLowerCase() || null;
   if (key === "id") {
@@ -715,6 +720,7 @@ function accountGroupForUi(account) {
   if (isRateLimitedAccount(account)) return "normal";
   const status = accountStatusForUi(account);
   if (status === "recovering" || status === "retry_wait") return "processing";
+  if (status === "active") return "normal";
   if (status === "healthy") return account.automation_materials_checked && account.automation_ready ? "normal" : "attention";
   if (status === "account_replaced") return "normal";
   return "attention";
@@ -1075,6 +1081,7 @@ function renderAccounts() {
     '<th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th>',
     accountSortHeader("account", ACCOUNT_SORT_LABELS.account),
     "<th>分组</th>",
+    "<th>套餐</th>",
     accountSortHeader("id", ACCOUNT_SORT_LABELS.id),
     accountSortHeader("status", ACCOUNT_SORT_LABELS.status),
     accountSortHeader("materials", ACCOUNT_SORT_LABELS.materials),
@@ -1094,6 +1101,7 @@ function renderAccounts() {
     <td class="selection-column">${eligible ? `<input type="checkbox" data-delete-disabled-account="${escapeHtml(accountId)}" aria-label="选择已确认停用账号 ${escapeHtml(accountId)}" ${state.selectedDisabledAccountIds.has(accountId) ? "checked" : ""} />` : ""}</td>
     <td><div class="account-name">${escapeHtml(account.email || account.username || "未命名账号")}</div><div class="account-sub">${escapeHtml(accountSecondaryText(account))}</div></td>
     <td><span class="account-groups">${escapeHtml(accountGroupNames(account))}</span></td>
+    <td><span class="account-plan">${escapeHtml(planLabel(account.plan_type))}</span></td>
     <td><code>${escapeHtml(account.sub2api_account_id)}</code></td>
     <td>${stateBadge(accountStatusForUi(account))}${needsScreenshotReview ? '<div class="account-sub evidence-needed">需重新核验截图</div>' : ""}</td>
     <td>${materialStatus(account)}</td>
@@ -1457,12 +1465,12 @@ function renderTasks() {
     if (statusFilter && statusFilter !== "processing" && task.status !== statusFilter) return false;
     if (stageFilter === "email_verification" && !task.used_email_verification) return false;
     if (stageFilter && stageFilter !== "email_verification" && task.stage !== stageFilter) return false;
-    return !search || [task.id, task.email, task.username, task.sub2api_account_id, taskGroupNames(task), task.status, task.stage, statusLabel(task.status), taskStageLabel(task)].some((value) => String(value ?? "").toLowerCase().includes(search));
+    return !search || [task.id, task.email, task.username, task.sub2api_account_id, taskGroupNames(task), task.plan_type, task.status, task.stage, statusLabel(task.status), taskStageLabel(task)].some((value) => String(value ?? "").toLowerCase().includes(search));
   });
   $("#tasks-empty").classList.toggle("hidden", items.length > 0);
   $("#tasks-empty").textContent = state.tasks.length && !items.length ? "没有匹配任务。" : "暂无恢复任务。";
   $("#tasks-body").innerHTML = items.map(({ task, count }) => `<tr>
-    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(taskGroupNames(task))}</td><td>${escapeHtml(taskStageLabel(task))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
+    <td><span class="task-id">${escapeHtml(task.id.slice(0, 8))}</span><div class="task-history">该账号 ${count} 次记录</div></td><td>${escapeHtml(task.email || task.username || task.sub2api_account_id)}</td><td>${escapeHtml(taskGroupNames(task))}</td><td><span class="account-plan">${escapeHtml(planLabel(task.plan_type))}</span></td><td>${escapeHtml(taskStageLabel(task))}</td><td>${stateBadge(task.status)}</td><td>${escapeHtml(formatDate(task.created_at))}</td>
     <td><div class="row-actions">${actionButton("detail", task.id, "日志")}${["failed", "manual_required"].includes(task.status) && task.account_status !== "account_deleted" ? actionButton("retry-task", task.id, "重试") : ""}</div></td>
   </tr>`).join("");
 }
@@ -1725,7 +1733,7 @@ async function completeReauth() {
 
 function renderTaskDetail(task) {
   $("#task-title").textContent = `任务 ${task.id.slice(0, 8)}`;
-  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>分组</strong>${escapeHtml(taskGroupNames(task))}</span><span><strong>阶段</strong>${escapeHtml(taskStageLabel(task))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
+  $("#task-meta").innerHTML = `<span><strong>账号</strong>${escapeHtml(task.sub2api_account_id)}</span><span><strong>分组</strong>${escapeHtml(taskGroupNames(task))}</span><span><strong>套餐</strong>${escapeHtml(planLabel(task.plan_type))}</span><span><strong>阶段</strong>${escapeHtml(taskStageLabel(task))}</span><span><strong>状态</strong>${escapeHtml(statusLabel(task.status))}</span><span class="task-error"><strong>处理结果</strong>${escapeHtml(taskErrorSummary(task))}</span>`;
   const logs = $("#task-logs");
   const stickToBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 32;
   releaseTaskEvidencePreviews(logs);

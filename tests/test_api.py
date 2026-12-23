@@ -102,6 +102,7 @@ def test_task_list_and_detail_include_current_account_groups(settings):
             503,
             [{"id": 6, "name": "free"}, {"id": 15, "name": "team"}],
         )
+        runtime.db.save_credentials(503, {"plan_type": "business"})
         runtime.db.upsert_account_snapshot(
             {"sub2api_account_id": 504, "email": "plain@example.com", "status": "healthy"}
         )
@@ -128,8 +129,10 @@ def test_task_list_and_detail_include_current_account_groups(settings):
         ]
         listed = next(item for item in task_list.json()["items"] if item["id"] == task_id)
         assert listed["groups"] == expected
+        assert listed["plan_type"] == "business"
         assert listed["used_email_verification"] == 1
         assert task_detail.json()["groups"] == expected
+        assert task_detail.json()["plan_type"] == "business"
         assert task_detail.json()["used_email_verification"] == 1
         without_email_code = next(
             item for item in task_list.json()["items"] if item["id"] == task_without_email_code

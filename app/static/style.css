@@ -214,6 +214,7 @@ th { background: var(--paper-soft); color: var(--muted); font-size: var(--font-m
 td { border-top: 1px solid var(--line); padding: 14px 20px; vertical-align: middle; }
 tr:hover td { background: var(--paper-soft); }
 .account-name { font-weight: 750; }
+.account-plan { font-weight: 750; text-transform: lowercase; }
 .account-sub { color: var(--muted); font-size: var(--font-label); }
 .mailbox-password { align-items: center; display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr) 30px; min-height: 28px; width: 190px; }
 .mailbox-password code { color: var(--ink); font-family: var(--font-mono); font-size: var(--font-label); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

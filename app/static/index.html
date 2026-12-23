@@ -67,7 +67,7 @@
           <section id="view-accounts" class="view-section content-section hidden">
             <div class="section-heading compact-heading"><div><h3>账号</h3></div><div class="section-tools"><input id="account-search" type="search" placeholder="搜索邮箱或 ID" aria-label="搜索账号" /><select id="account-group-filter" aria-label="按 Sub2API 分组筛选"><option value="">全部 Sub2API 分组</option></select><select id="account-filter" aria-label="按账号状态筛选"><option value="">全部状态</option><option value="attention">需要处理</option><option value="processing">处理中</option><option value="normal">正常账号</option></select><button id="delete-disabled-selected" class="button danger" type="button" disabled>删除已选停用账号（0）</button></div></div>
             <p id="account-delete-status" class="muted account-delete-status" role="status"></p>
-            <div class="table-wrap"><table><thead><tr id="accounts-head"><th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th><th>账号</th><th>分组</th><th>Sub2API ID</th><th>状态</th><th>自动登录材料</th><th>凭据</th><th>最近 401</th><th>操作</th></tr></thead><tbody id="accounts-body"></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr id="accounts-head"><th class="selection-column"><input id="select-all-disabled" type="checkbox" aria-label="全选当前显示的已确认停用账号" /></th><th>账号</th><th>分组</th><th>套餐</th><th>Sub2API ID</th><th>状态</th><th>自动登录材料</th><th>凭据</th><th>最近 401</th><th>操作</th></tr></thead><tbody id="accounts-body"></tbody></table></div>
             <div id="accounts-pagination" class="table-pagination hidden"><span id="accounts-page-summary"></span><div><button id="accounts-page-prev" class="button secondary" type="button">上一页</button><button id="accounts-page-next" class="button secondary" type="button">下一页</button></div></div>
             <div id="accounts-empty" class="empty hidden">还没有同步到 OpenAI OAuth 账号。</div>
           </section>
@@ -80,7 +80,7 @@
 
           <section id="view-logs" class="view-section content-section hidden">
             <div class="section-heading compact-heading"><div><h3>恢复日志</h3></div><div class="section-tools"><input id="task-search" type="search" placeholder="搜索任务、邮箱、分组或 ID" aria-label="搜索恢复任务" /><select id="task-group-filter" aria-label="按分组筛选恢复任务"><option value="">全部分组</option></select><select id="task-status-filter" aria-label="按结果筛选恢复任务"><option value="">全部结果</option><option value="processing">处理中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="skipped">已跳过</option><option value="manual_required">等待授权</option></select><select id="task-stage-filter" aria-label="按阶段筛选恢复任务"><option value="">全部阶段</option><option value="email_verification">需邮箱验证码</option><option value="automation_blocked">缺少材料</option><option value="account_disabled">账号停用</option><option value="retry_wait">等待重试</option></select></div></div>
-            <div class="table-wrap"><table><thead><tr><th>任务</th><th>账号</th><th>分组</th><th>阶段</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="tasks-body"></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr><th>任务</th><th>账号</th><th>分组</th><th>套餐</th><th>阶段</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="tasks-body"></tbody></table></div>
             <div id="tasks-empty" class="empty hidden">暂无恢复任务。</div>
           </section>
 
@@ -199,6 +199,6 @@
         <div class="dialog-actions"><button id="check-update" class="button secondary" type="button">检查更新</button><a id="release-link" class="button quiet hidden" target="_blank" rel="noreferrer">发行说明</a><button id="start-update" class="button primary" type="button" disabled>立即更新</button></div>
       </form>
     </dialog>
-    <script src="/static/app.js?v=local-account-filters-v1" defer></script>
+    <script src="/static/app.js?v=account-plan-columns-v1" defer></script>
   </body>
 </html>

@@ -1750,7 +1750,7 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT t.*, m.email, m.username,
+                SELECT t.*, m.email, m.username, m.credentials_encrypted,
                     EXISTS (
                         SELECT 1 FROM recovery_logs l
                         WHERE l.task_id=t.id AND l.stage='email_code'
@@ -1766,6 +1766,8 @@ class Database:
         if not row:
             return None
         item = dict(row)
+        item["plan_type"] = self.credentials_from_mapping(item).get("plan_type") or ""
+        item.pop("credentials_encrypted", None)
         item["groups"] = self._task_account_groups(int(item["sub2api_account_id"]))
         return item
 
@@ -1779,7 +1781,7 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT t.*, m.email, m.username,
+                SELECT t.*, m.email, m.username, m.credentials_encrypted,
                     CASE
                         WHEN m.status='account_deleted'
                           OR (t.error_reason LIKE '%get_account: account not found%')
@@ -1805,6 +1807,8 @@ class Database:
         groups_by_account = self.account_groups_for_many(account_ids)
         for row in rows:
             item = dict(row)
+            item["plan_type"] = self.credentials_from_mapping(item).get("plan_type") or ""
+            item.pop("credentials_encrypted", None)
             account_id = int(item["sub2api_account_id"])
             item["groups"] = [
                 {"group_id": int(group["group_id"]), "name": str(group["name"])}
